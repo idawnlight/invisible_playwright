@@ -645,12 +645,16 @@ async def _run_console_pageerror_and_runtime_enable_stealth() -> None:
             consoles: List[Tuple[str, str, str]] = []
             errors: List[str] = []
             got_error_ev = asyncio.Event()
-            page.on(
-                "console",
-                lambda m: consoles.append(
-                    (m.type, m.text, m.location.get("url", ""))
-                ),
-            )
+            got_probe_consoles = asyncio.Event()
+            probe_target_count: List[Optional[int]] = [None]
+
+            def _on_console(m: Any) -> None:
+                consoles.append((m.type, m.text, m.location.get("url", "")))
+                target = probe_target_count[0]
+                if target is not None and len(consoles) >= target:
+                    got_probe_consoles.set()
+
+            page.on("console", _on_console)
 
             def _on_page_err(exc: Any) -> None:
                 errors.append(str(exc))
@@ -671,6 +675,7 @@ async def _run_console_pageerror_and_runtime_enable_stealth() -> None:
 
             # Verify Runtime.enable stealth probes stay completely clean
             before_count = len(consoles)
+            probe_target_count[0] = before_count + 2
             probe = await page.evaluate("""() => {
                 let errStackGetter = false;
                 const err = new Error('probe');
@@ -697,6 +702,8 @@ async def _run_console_pageerror_and_runtime_enable_stealth() -> None:
                 "proxyTrapped": False,
                 "landingLeak": False,
             }
+            # Wait for the two async probe console notifications to arrive in Python
+            await got_probe_consoles.wait()
             # Locator queries in utility world must NOT emit spurious console messages
             count_after_probe = len(consoles)
             assert count_after_probe >= before_count + 2
