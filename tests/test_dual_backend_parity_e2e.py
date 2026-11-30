@@ -131,9 +131,9 @@ def test_sync_dual_backend_stealth_navigation_and_isolation(
     ) as browser:
         assert browser.browser_type.name == backend
         if backend == "firefox":
-            assert browser.version == "160.0.1"
+            assert browser.version == "161.0"
         else:
-            assert browser.version == "158.0.8127.36"
+            assert browser.version == "158.0.8127.88"
 
         page = browser.new_page()
         page.goto(f"{parity_server}/")
@@ -315,7 +315,7 @@ def test_simultaneous_firefox_and_chromium_in_single_process(
                 "({ua: navigator.userAgent, platform: navigator.platform, wd: navigator.webdriver, traps: window.__traps})"
             )
 
-            assert "Firefox/160.0" in fx_sig["ua"]
+            assert "Firefox/161.0" in fx_sig["ua"]
             assert fx_sig["platform"] == "Win32"
             assert fx_sig["wd"] is False
             assert fx_sig["traps"] == {"qsHits": 0, "stackHits": 0}

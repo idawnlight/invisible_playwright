@@ -103,18 +103,23 @@ def test_the_socket_process_and_a_tab_process_have_a_seccomp_filter(firefox_bina
           await pc.setLocalDescription(await pc.createOffer());
           await new Promise(r => setTimeout(r, 1500));
         }""")
+        # Firefox 161+ removed the standalone socket process (WebRTC runs via PBackground/PUDPSocket).
+        # Require a socket process only when the sealed engine predates Firefox 161.
+        major = int((browser.version or "0").split(".", 1)[0])
+        need_socket = major < 161
         sockets, tabs = [], []
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             kids = _children_of(firefox_binary)
             sockets = [pid for pid, kind in kids if kind == "socket"]
             tabs = [pid for pid, kind in kids if kind == "tab"]
-            if sockets and tabs:
+            if tabs and (sockets or not need_socket):
                 break
             time.sleep(0.5)
         say = _settled_seccomp(sockets + tabs)
         known = "socket %s, tab %s; %s" % (sockets, tabs, _kernel_says())
-        assert sockets, "the browser has no socket process after a PeerConnection (%s)" % known
+        if need_socket:
+            assert sockets, "the browser has no socket process after a PeerConnection (%s)" % known
         assert tabs, "the browser has no tab process (%s)" % known
         unsandboxed = {pid: s for pid, s in say.items() if s != "2"}
         assert unsandboxed == {}, (

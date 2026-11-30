@@ -4,6 +4,15 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.60.0] - 2026-11-30
+
+### Changed
+- **Upgraded Firefox engine to Firefox 161.0 (`firefox-161.0-r1`, paired with `invisible_core 161.85.0`)**:
+  - Ported upstream stealth patch series `firefox-69..71` onto `FIREFOX_161_0_RELEASE` (`9c70d5d48c866afc2e581d6b7ff6de98a1371d99`), including native popup chrome geometry (`zoom.stealth.screen.popup_client_top`), retail WebGL/WebGPU/shader-language declarations, pointer/select/dropdown input refinements, and Firefox 161 SocketProcess removal + `std::make_unique` / `SourceSurfaceRecording` compatibility.
+  - Absorbed `invisible_core v71.85.0` improvements: `window_frame.py` chrome/popup geometry formulas, retail reference tables (`data/retail/*.json`), `juggler/lifecycle.py` new-document-only child-frame retirement (fixing same-document hash/history child detachment), GIL-safe `testing/stack_watchdog.py`, and `_fpforge` storage/GPU sampling updates.
+- **Upgraded Chromium engine to Chromium 158.0.8127.88 (`chromium-158.0.8127.88-r1`)**:
+  - Updated `_cdp/seal.json` from `chromium-158.0.8127.36-r2` to Linux Stable `158.0.8127.88` (`0cefb18236a23db1ebb6b2bc040fbbaf8cbe759e`), preserving all desktop hardware, WebGL, CDP stealth, and V8 `Isolate::DefaultLocale` thread-safety patches (`dcheck_always_on = false`).
+
 ## [0.59.0] - 2026-11-27
 
 ### Changed

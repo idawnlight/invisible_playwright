@@ -342,19 +342,22 @@ def firefox_binary():
 # No new pytest marker: the marker vocabulary is shared with invisible_core
 # and a marker only here would make the two drift.
 _ENGINE_TAG = re.compile(r"^firefox-(\d+)(?:-candidate)?$")
-# Fork release tags follow Mozilla's version (`firefox-160.0.1-r1`); Firefox 160
-# in this fork absorbs upstream `firefox-68`.
+# Fork release tags follow Mozilla's version (`firefox-161.0-r1`); Firefox 160
+# absorbed upstream `firefox-68`, and Firefox 161 absorbs upstream `firefox-71`.
 _FORK_SEAL_TAG = re.compile(r"^firefox-(\d+)\.\d+(?:\.\d+)?-r\d+$")
 
 
 def _engine_number(tag):
-    """N of `firefox-N` / `firefox-N-candidate` (or fork `firefox-160.*-r*`), or None."""
+    """N of `firefox-N` / `firefox-N-candidate` (or fork `firefox-161.*-r*`), or None."""
     m = _ENGINE_TAG.match(tag or "")
     if m:
         return int(m.group(1))
     fm = _FORK_SEAL_TAG.match(tag or "")
     if fm:
-        return 68 + (int(fm.group(1)) - 160)
+        major = int(fm.group(1))
+        if major >= 161:
+            return 71 + (major - 161)
+        return 68 + (major - 160)
     return None
 
 
