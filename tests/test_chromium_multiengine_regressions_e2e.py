@@ -2733,3 +2733,167 @@ async def _run_v059_parity_check(backend: str) -> None:
             assert png[:8] == b"\x89PNG\r\n\x1a\n"
         finally:
             await context.close()
+
+
+def test_chromium_document_start_landing_scrolled_nested_oopif_and_diagnostics() -> None:
+    """Verify:
+    1. Document-start utility-world landing listeners run BEFORE page window-capture
+       stopImmediatePropagation() in set_content, same-origin iframe, and nested OOPIF
+       (with zero main-world __invpwLanding leak).
+    2. Scrolled main frame + scrolled same-origin iframe + CSS-scaled scrolled nested
+       OOPIF compute exact coordinates (no DOM.getBoxModel double-scroll subtraction)
+       and deliver trusted clicks accurately.
+    3. Genuine ActionMissed errors carry pointerdown and main-frame attribution context.
+    """
+    asyncio.run(_run_document_start_landing_scrolled_nested_oopif_and_diagnostics())
+
+
+async def _run_document_start_landing_scrolled_nested_oopif_and_diagnostics() -> None:
+    main_tpl = """<!doctype html>
+<html><body style="margin:0;height:2400px;">
+<div id="same-wrap" style="position:absolute;left:100px;top:400px;width:400px;height:400px;border:5px solid #000;padding:10px;">
+  <iframe id="same" src="http://127.0.0.1:__P1__/inner" style="width:380px;height:380px;border:0;"></iframe>
+</div>
+<div id="oopif-wrap" style="position:absolute;left:560px;top:400px;width:400px;height:400px;border:5px solid #000;padding:10px;transform:scale(1.2);transform-origin:0 0;">
+  <iframe id="oopif_outer" src="http://localhost:__P2__/outer" style="width:360px;height:360px;border:0;"></iframe>
+</div>
+<div id="overlay" style="display:none;position:fixed;inset:0;z-index:9999;"></div>
+</body></html>"""
+
+    outer_tpl = """<!doctype html>
+<html><body style="margin:0;height:1200px;">
+<div style="position:absolute;left:20px;top:250px;width:300px;height:300px;border:2px solid red;">
+  <iframe id="oopif_inner" src="http://127.0.0.1:__P3__/inner" style="width:280px;height:280px;border:0;"></iframe>
+</div>
+</body></html>"""
+
+    inner_html = """<!doctype html>
+<html><body style="margin:0;height:1000px;">
+<button id="btn" style="position:absolute;left:30px;top:180px;width:120px;height:60px;">Hit</button>
+<button id="btn_pd" style="position:absolute;left:30px;top:250px;width:120px;height:60px;">PD</button>
+<script>
+window.__clicks = 0;
+window.addEventListener('mousedown', (e) => {
+  if (e.target && e.target.id === 'btn') e.stopImmediatePropagation();
+}, { capture: true });
+document.getElementById('btn').addEventListener('click', () => { window.__clicks++; });
+document.getElementById('btn_pd').addEventListener('pointerdown', (e) => e.preventDefault());
+</script>
+</body></html>"""
+
+    ports: Dict[str, int] = {}
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args: Any) -> None:
+            pass
+
+        def do_GET(self) -> None:
+            if self.path == "/":
+                body = (
+                    main_tpl.replace("__P1__", str(ports["p1"]))
+                    .replace("__P2__", str(ports["p2"]))
+                )
+            elif self.path == "/outer":
+                body = outer_tpl.replace("__P3__", str(ports["p3"]))
+            else:
+                body = inner_html
+            data = body.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    with ExitStack() as stack:
+        srvs = [ThreadingHTTPServer(("127.0.0.1", 0), Handler) for _ in range(3)]
+        ports["p1"], ports["p2"], ports["p3"] = (s.server_address[1] for s in srvs)
+        for srv in srvs:
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            stack.callback(srv.server_close)
+            stack.callback(srv.shutdown)
+
+        async with InvisiblePlaywright(
+            backend="chromium",
+            headless=True,
+            seed=42,
+            humanize=False,
+            locale="en-US",
+            timezone="UTC",
+        ) as browser:
+            # A1. set_content() uses document.open() which wipes window listeners;
+            # ensureListeners() must seamlessly re-attach landing listeners.
+            p0 = await browser.new_page()
+            await p0.set_content(
+                '<!doctype html><body><button id="ok">OK</button>'
+                "<script>window.__ok=0;document.getElementById('ok').onclick=()=>window.__ok++;</script></body>"
+            )
+            await p0.locator("#ok").click(delay=30)
+            assert await p0.evaluate("window.__ok") == 1
+            assert await p0.evaluate("'__invpwLanding' in window") is False
+            # A2. Real navigated main frame with window-capture stopImmediatePropagation
+            await p0.goto(f"http://127.0.0.1:{ports['p1']}/inner", wait_until="load")
+            await p0.locator("#btn").click(delay=40)
+            assert await p0.evaluate("window.__clicks") == 1
+            assert await p0.evaluate("'__invpwLanding' in window") is False
+            await p0.close()
+
+            # B. Scrolled main + scrolled same-origin iframe + scaled scrolled nested OOPIF
+            page = await browser.new_page()
+            await page.goto(f"http://127.0.0.1:{ports['p1']}/", wait_until="load")
+            outer = next(f for f in page.frames if "/outer" in f.url)
+            same = next(
+                f for f in page.frames if f"127.0.0.1:{ports['p1']}/inner" in f.url
+            )
+            nested = next(
+                f for f in page.frames if f"127.0.0.1:{ports['p3']}/inner" in f.url
+            )
+            await same.wait_for_selector("#btn", state="visible")
+            await nested.wait_for_selector("#btn", state="visible")
+            await page.evaluate(
+                "() => { window.scrollTo(0, 200); return window.scrollY; }"
+            )
+            await outer.evaluate(
+                "() => { window.scrollTo(0, 150); return window.scrollY; }"
+            )
+            await same.evaluate(
+                "() => { window.scrollTo(0, 100); return window.scrollY; }"
+            )
+            await nested.evaluate(
+                "() => { window.scrollTo(0, 100); return window.scrollY; }"
+            )
+
+            assert await page.evaluate("'__invpwLanding' in window") is False
+            assert await same.evaluate("'__invpwLanding' in window") is False
+            assert await nested.evaluate("'__invpwLanding' in window") is False
+
+            # Bounding boxes must match true viewport geometry under scroll + scale
+            same_box = await same.locator("#btn").bounding_box()
+            nested_box = await nested.locator("#btn").bounding_box()
+            assert same_box is not None and nested_box is not None
+            assert abs(same_box["x"] - 145.0) < 2.0 and abs(same_box["y"] - 295.0) < 2.0
+            assert abs(nested_box["x"] - 640.4) < 2.5 and abs(nested_box["y"] - 436.4) < 2.5
+
+            # Clicks succeed despite page window-capture stopImmediatePropagation
+            await same.locator("#btn").click(delay=50)
+            assert await same.evaluate("window.__clicks") == 1
+            await nested.locator("#btn").click(delay=50)
+            assert await nested.evaluate("window.__clicks") == 1
+
+            # C. pointerdown.preventDefault() reports pointerdown target + defaultPrevented
+            with pytest.raises(PlaywrightError) as pd_err:
+                await nested.locator("#btn_pd").click(delay=50)
+            pd_msg = str(pd_err.value)
+            assert "pointerdown reached button#btn_pd [defaultPrevented]" in pd_msg
+            assert "[main frame: no mousedown]" in pd_msg
+
+            # D. Main-frame overlay intercepting OOPIF click reports main-frame target
+            await page.evaluate(
+                "() => { document.getElementById('overlay').style.display = 'block'; }"
+            )
+            with pytest.raises(PlaywrightError) as ov_err:
+                await nested.locator("#btn").click(delay=50)
+            ov_msg = str(ov_err.value)
+            assert "(no pointerdown either)" in ov_msg
+            assert "[main frame: mousedown on div#overlay]" in ov_msg
+            assert "[main frame: mouseup on div#overlay]" in ov_msg
+            await page.close()

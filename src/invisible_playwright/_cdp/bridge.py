@@ -32,22 +32,42 @@ _BIND_END_SENTINEL = "__invpw_bind_end__"
 
 _LANDING_BOOTSTRAP_JS = """(() => {
   if (globalThis.__invpwLanding) return true;
-  const counts = { mousemove: 0, mousedown: 0, mouseup: 0 };
+  const counts = { mousemove: 0, mousedown: 0, mouseup: 0, pointerdown: 0, pointerup: 0 };
   const armedSeq = { mousemove: 0, mousedown: 0, mouseup: 0 };
-  const ring = { mousemove: [], mousedown: [], mouseup: [] };
+  const ring = { mousemove: [], mousedown: [], mouseup: [], pointerdown: [], pointerup: [] };
+  const waiters = { mousemove: [], mousedown: [], mouseup: [] };
   const armed = new Map();
   let nextToken = 0;
-  for (const type of ['mousemove', 'mousedown', 'mouseup']) {
-    window.addEventListener(type, (ev) => {
+  const flushWaiters = (type) => {
+    const list = waiters[type];
+    if (!list || !list.length) return;
+    const seq = counts[type] || 0;
+    for (let i = list.length - 1; i >= 0; i--) {
+      if (seq >= list[i].expectedSeq) {
+        const w = list.splice(i, 1)[0];
+        w.done();
+      }
+    }
+  };
+  const listeners = {};
+  for (const type of ['mousemove', 'mousedown', 'mouseup', 'pointerdown', 'pointerup']) {
+    listeners[type] = (ev) => {
       if (!ev.isTrusted) return;
       const seq = ++counts[type];
       const path = typeof ev.composedPath === 'function' ? ev.composedPath() : [];
       const rawTarget = path.length ? path[0] : ev.target;
       const arr = ring[type];
-      arr.push({ seq, doc: document, target: rawTarget, path });
+      arr.push({ seq, doc: document, target: rawTarget, path, at: Date.now(), ev });
       if (arr.length > 16) arr.shift();
-    }, { capture: true, passive: true });
+      flushWaiters(type);
+    };
   }
+  const ensureListeners = () => {
+    for (const type of ['mousemove', 'mousedown', 'mouseup', 'pointerdown', 'pointerup']) {
+      window.addEventListener(type, listeners[type], { capture: true, passive: true });
+    }
+  };
+  ensureListeners();
   const describe = (t) => {
     if (!t) return 'nothing';
     if (t.nodeType === 3) t = t.parentNode;
@@ -56,20 +76,56 @@ _LANDING_BOOTSTRAP_JS = """(() => {
     const cls = t.classList && t.classList.length ? '.' + Array.from(t.classList).join('.') : '';
     return t.tagName.toLowerCase() + id + cls;
   };
+  const waitForSeq = (type, expectedSeq, budgetMs) => new Promise((resolve) => {
+    if ((counts[type] || 0) >= expectedSeq) { resolve(); return; }
+    let settled = false;
+    const entry = { expectedSeq, done: null };
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      const list = waiters[type];
+      if (list) {
+        const idx = list.indexOf(entry);
+        if (idx >= 0) list.splice(idx, 1);
+      }
+      resolve();
+    };
+    entry.done = finish;
+    if (waiters[type]) waiters[type].push(entry);
+    const timer = setTimeout(finish, budgetMs);
+  });
+  const pointerPair = { mousedown: 'pointerdown', mouseup: 'pointerup' };
   globalThis.__invpwLanding = {
     arm(node, type) {
+      ensureListeners();
       const token = ++nextToken;
       if (armed.size > 16) armed.delete(armed.keys().next().value);
       const since = counts[type] || 0;
       const expectedSeq = (armedSeq[type] = Math.max(armedSeq[type] || 0, since) + 1);
+      const pType = pointerPair[type] || '';
+      const sincePointer = pType ? (counts[pType] || 0) : 0;
       armed.set(token, {
         node,
         doc: node && node.ownerDocument ? node.ownerDocument : document,
         type,
         since,
-        expectedSeq
+        expectedSeq,
+        pType,
+        sincePointer
       });
       return token;
+    },
+    recent(type, sinceMs) {
+      const arr = ring[type] || [];
+      for (let i = arr.length - 1; i >= 0; i--) {
+        if (arr[i].at >= sinceMs) {
+          const t = arr[i].target && arr[i].target.nodeType === 3 ? arr[i].target.parentNode : arr[i].target;
+          const dp = !!(arr[i].ev && arr[i].ev.defaultPrevented);
+          return { seen: true, on: describe(t), dp };
+        }
+      }
+      return { seen: false, on: '', dp: false };
     },
     async read(token) {
       const entry = armed.get(token);
@@ -77,12 +133,24 @@ _LANDING_BOOTSTRAP_JS = """(() => {
       if (!entry || !entry.node) {
         return { landed: false, on: 'target detached before verdict' };
       }
-      const { node, doc, type, since, expectedSeq } = entry;
+      const { node, doc, type, since, expectedSeq, pType, sincePointer } = entry;
       if ((counts[type] || 0) < expectedSeq) {
-        await new Promise((r) => setTimeout(r, 0));
+        await waitForSeq(type, expectedSeq, 40);
       }
       if ((counts[type] || 0) <= since) {
-        return { landed: false, on: 'no ' + type + ' has reached this document since the landing was armed' };
+        let diag = '';
+        if (pType) {
+          const pArr = ring[pType] || [];
+          const pHit = pArr.find((r) => r.seq > sincePointer);
+          if (pHit) {
+            const pt = pHit.target && pHit.target.nodeType === 3 ? pHit.target.parentNode : pHit.target;
+            const pdp = !!(pHit.ev && pHit.ev.defaultPrevented);
+            diag = ' (' + pType + ' reached ' + describe(pt) + (pdp ? ' [defaultPrevented]' : '') + ')';
+          } else {
+            diag = ' (no ' + pType + ' either)';
+          }
+        }
+        return { landed: false, on: 'no ' + type + ' has reached this document since the landing was armed' + diag };
       }
       const arr = ring[type] || [];
       const hit = arr.find((r) => r.seq === expectedSeq) || arr.find((r) => r.seq > since) || arr[arr.length - 1];
@@ -1028,8 +1096,9 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                     for f in item.split("=", 1)[1].split(",")
                     if f.strip()
                 ]
-                if "PaintHolding" not in raw_feats:
-                    raw_feats.append("PaintHolding")
+                for feat in ("PaintHolding", "PaintHoldingForIframes"):
+                    if feat not in raw_feats:
+                        raw_feats.append(feat)
                 merged_extra.append(f"--disable-features={','.join(raw_feats)}")
                 merged_disable_features = True
             else:
@@ -1051,7 +1120,7 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
             "--use-angle=gl",
         ]
         if not merged_disable_features:
-            args.append("--disable-features=PaintHolding")
+            args.append("--disable-features=PaintHolding,PaintHoldingForIframes")
         if no_sandbox:
             args.append("--no-sandbox")
 
@@ -1347,7 +1416,7 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
         state: _PageSessionState,
         j_ev_type: str,
         lands_spec: Any,
-    ) -> Optional[tuple[str, int, str, Optional[str], int]]:
+    ) -> Optional[tuple[str, int, str, Optional[str], int, str, int]]:
         if not isinstance(lands_spec, dict):
             return None
         fid = str(lands_spec.get("frameId") or state.main_frame_id)
@@ -1360,8 +1429,28 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
         util_sid, util_int = self._parse_util_ctx(state, util_ctx)
         nav_before = state.nav_loaders.get(fid)
         win_open_before = state.window_opened_seq
+        armed_wall_ms = int(time.time() * 1000)
+        arm_decl = (
+            "function(evType) {"
+            "  return globalThis.__invpwLanding"
+            "    ? globalThis.__invpwLanding.arm(this, evType)"
+            "    : 0;"
+            "}"
+        )
         try:
-            if (util_sid, util_ctx) not in state.landing_ready:
+            arm_res = self._raw.send(
+                "Runtime.callFunctionOn",
+                {
+                    "objectId": oid,
+                    "functionDeclaration": arm_decl,
+                    "arguments": [{"value": j_ev_type}],
+                    "returnByValue": True,
+                },
+                session=util_sid,
+                timeout=5.0,
+            )
+            token = int(((arm_res.get("result") or {}).get("value")) or 0)
+            if token == 0:
                 self._raw.send(
                     "Runtime.evaluate",
                     {
@@ -1372,27 +1461,29 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                     session=util_sid,
                     timeout=5.0,
                 )
-                state.landing_ready.add((util_sid, util_ctx))
-            arm_res = self._raw.send(
-                "Runtime.callFunctionOn",
-                {
-                    "objectId": oid,
-                    "functionDeclaration": (
-                        "function(evType) {"
-                        "  return globalThis.__invpwLanding"
-                        "    ? globalThis.__invpwLanding.arm(this, evType)"
-                        "    : 0;"
-                        "}"
-                    ),
-                    "arguments": [{"value": j_ev_type}],
-                    "returnByValue": True,
-                },
-                session=util_sid,
-                timeout=5.0,
-            )
-            token = int(((arm_res.get("result") or {}).get("value")) or 0)
+                arm_res = self._raw.send(
+                    "Runtime.callFunctionOn",
+                    {
+                        "objectId": oid,
+                        "functionDeclaration": arm_decl,
+                        "arguments": [{"value": j_ev_type}],
+                        "returnByValue": True,
+                    },
+                    session=util_sid,
+                    timeout=5.0,
+                )
+                token = int(((arm_res.get("result") or {}).get("value")) or 0)
             if token > 0:
-                return (util_sid, util_int, fid, nav_before, win_open_before * 1000000 + token)
+                state.landing_ready.add((util_sid, util_ctx))
+                return (
+                    util_sid,
+                    util_int,
+                    fid,
+                    nav_before,
+                    win_open_before * 1000000 + token,
+                    j_ev_type,
+                    armed_wall_ms,
+                )
         except (juggler_conn.TargetClosedError, juggler_conn.ProtocolError):
             return None
         return None
@@ -1400,7 +1491,7 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
     def _read_mouse_landing(
         self,
         state: _PageSessionState,
-        armed_info: Optional[tuple[str, int, str, Optional[str], int]],
+        armed_info: Optional[tuple[str, int, str, Optional[str], int, str, int]],
     ) -> Optional[Dict[str, Any]]:
         if state.dialog_open or self._closed:
             return None
@@ -1409,7 +1500,7 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                 return None
         if armed_info is None:
             return None
-        util_sid, util_int, fid, nav_before, packed = armed_info
+        util_sid, util_int, fid, nav_before, packed, j_ev_type, armed_wall_ms = armed_info
         win_open_before = packed // 1000000
         token = packed % 1000000
         if state.window_opened_seq != win_open_before:
@@ -1434,9 +1525,42 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
             return None
         verdict = (res.get("result") or {}).get("value")
         if isinstance(verdict, dict) and "landed" in verdict:
+            landed = bool(verdict.get("landed"))
+            on_desc = str(verdict.get("on") or "")
+            if (
+                not landed
+                and fid != state.main_frame_id
+                and "has reached this document since the landing was armed" in on_desc
+            ):
+                main_util = state.utility_contexts.get(state.main_frame_id)
+                if main_util:
+                    try:
+                        m_sid, m_int = self._parse_util_ctx(state, main_util)
+                        m_res = self._raw.send(
+                            "Runtime.evaluate",
+                            {
+                                "expression": (
+                                    "globalThis.__invpwLanding"
+                                    f" && globalThis.__invpwLanding.recent({json.dumps(j_ev_type)}, {armed_wall_ms - 100})"
+                                ),
+                                "contextId": m_int,
+                                "returnByValue": True,
+                            },
+                            session=m_sid,
+                            timeout=2.0,
+                        )
+                        m_val = (m_res.get("result") or {}).get("value")
+                        if isinstance(m_val, dict):
+                            if m_val.get("seen"):
+                                dp_tag = " [defaultPrevented]" if m_val.get("dp") else ""
+                                on_desc += f" [main frame: {j_ev_type} on {m_val.get('on') or 'nothing'}{dp_tag}]"
+                            else:
+                                on_desc += f" [main frame: no {j_ev_type}]"
+                    except (juggler_conn.TargetClosedError, juggler_conn.ProtocolError):
+                        pass
             return {
-                "landed": bool(verdict.get("landed")),
-                "on": str(verdict.get("on") or ""),
+                "landed": landed,
+                "on": on_desc,
             }
         return None
 
@@ -2031,7 +2155,7 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
             return
         state.utility_world_sessions.add(sid)
         for doc_params in (
-            {"source": "", "worldName": UTILITY_WORLD},
+            {"source": _LANDING_BOOTSTRAP_JS, "worldName": UTILITY_WORLD},
             {"source": self._intrinsics_bootstrap},
         ):
             if use_post:
@@ -2903,6 +3027,15 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                         {"executionContextId": old_util},
                         page_sid,
                     )
+                self._raw.post(
+                    "Runtime.evaluate",
+                    {
+                        "expression": _LANDING_BOOTSTRAP_JS,
+                        "contextId": new_id,
+                        "returnByValue": True,
+                    },
+                    session=raw_sid,
+                )
                 self.dispatch_event(
                     "Runtime.executionContextCreated",
                     {
@@ -4273,11 +4406,15 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                         x1, y1, x2, y2, _x3, _y3, x4, y4 = (
                             float(v) for v in content[:8]
                         )
-                        # DOM.getBoxModel returns document coordinates in Blink; subtract owner-frame scroll
-                        # and recursively add parent frame origin if nested inside a parent iframe.
-                        parent_off_x, parent_off_y = 0.0, 0.0
+                        # DOM.getBoxModel returns coordinates already in owner_sid's
+                        # root-frame viewport space (matches getBoundingClientRect).
+                        # When the owner lives inside an OOPIF session, compose with
+                        # that parent OOPIF's affine transform into main-frame space.
+                        p_ox, p_oy = 0.0, 0.0
+                        p_ex_x, p_ex_y = 1.0, 0.0
+                        p_ey_x, p_ey_y = 0.0, 1.0
                         if owner_sid != session_id:
-                            parent_fid = next(
+                            parent_fid = state.session_root_frame.get(owner_sid) or next(
                                 (
                                     pfid
                                     for pfid, psid in state.frame_sessions.items()
@@ -4292,38 +4429,14 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                                     {"frameId": parent_fid},
                                     timeout=timeout,
                                 )
-                                parent_off_x = float(p_orig.get("x") or 0.0)
-                                parent_off_y = float(p_orig.get("y") or 0.0)
-
-                        owner_fid = (
-                            state.main_frame_id
-                            if owner_sid == session_id
-                            else next(
-                                (
-                                    pfid
-                                    for pfid, psid in state.frame_sessions.items()
-                                    if psid == owner_sid
-                                ),
-                                state.main_frame_id,
-                            )
-                        )
-                        owner_util = state.utility_contexts.get(owner_fid)
-                        sx, sy = 0.0, 0.0
-                        if owner_util:
-                            o_sid, o_int = self._parse_util_ctx(state, owner_util)
-                            s_res = self._raw.send(
-                                "Runtime.evaluate",
-                                {
-                                    "expression": "({x: window.scrollX, y: window.scrollY})",
-                                    "contextId": o_int,
-                                    "returnByValue": True,
-                                },
-                                session=o_sid,
-                                timeout=timeout,
-                            )
-                            s_val = ((s_res.get("result") or {}).get("value")) or {}
-                            sx = float(s_val.get("x") or 0.0)
-                            sy = float(s_val.get("y") or 0.0)
+                                p_ox = float(p_orig.get("x") or 0.0)
+                                p_oy = float(p_orig.get("y") or 0.0)
+                                p_ex = p_orig.get("ex") or {}
+                                p_ey = p_orig.get("ey") or {}
+                                p_ex_x = float(p_ex.get("x", 1.0))
+                                p_ex_y = float(p_ex.get("y", 0.0))
+                                p_ey_x = float(p_ey.get("x", 0.0))
+                                p_ey_y = float(p_ey.get("y", 1.0))
 
                         util_ctx = state.utility_contexts.get(fid)
                         cw, ch = 0.0, 0.0
@@ -4346,11 +4459,19 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                             cw = max(math.hypot(x2 - x1, y2 - y1), 1.0)
                         if ch <= 0:
                             ch = max(math.hypot(x4 - x1, y4 - y1), 1.0)
+                        c_ex_x, c_ex_y = (x2 - x1) / cw, (y2 - y1) / cw
+                        c_ey_x, c_ey_y = (x4 - x1) / ch, (y4 - y1) / ch
                         return {
-                            "x": parent_off_x + x1 - sx,
-                            "y": parent_off_y + y1 - sy,
-                            "ex": {"x": (x2 - x1) / cw, "y": (y2 - y1) / cw},
-                            "ey": {"x": (x4 - x1) / ch, "y": (y4 - y1) / ch},
+                            "x": p_ox + x1 * p_ex_x + y1 * p_ey_x,
+                            "y": p_oy + x1 * p_ex_y + y1 * p_ey_y,
+                            "ex": {
+                                "x": c_ex_x * p_ex_x + c_ex_y * p_ey_x,
+                                "y": c_ex_x * p_ex_y + c_ex_y * p_ey_y,
+                            },
+                            "ey": {
+                                "x": c_ey_x * p_ex_x + c_ey_y * p_ey_x,
+                                "y": c_ey_x * p_ex_y + c_ey_y * p_ey_y,
+                            },
                         }
             except (juggler_conn.TargetClosedError, juggler_conn.ProtocolError):
                 pass

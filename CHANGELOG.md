@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.61.1] - 2026-12-04
+
+### Fixed
+- **Chromium CDP landing verification (`_cdp/bridge.py`)**:
+  - Bootstrapped `_LANDING_BOOTSTRAP_JS` at `document-start` in `UTILITY_WORLD` via `Page.addScriptToEvaluateOnNewDocument` (and eagerly on `Runtime.executionContextCreated` with idempotent `ensureListeners()` recovery after `document.open()`/`set_content()`), so trusted capture listeners always register before page scripts and are no longer masked by page-side `window` capture `stopImmediatePropagation()` while keeping zero main-world footprint.
+  - Replaced the single `setTimeout(r, 0)` in `__invpwLanding.read()` with an event-driven waiter (40 ms bounded fallback) so high-contention OOPIF clicks settle without premature misses, and enriched genuine landing-miss diagnostics with target `pointerdown`/`pointerup` (`defaultPrevented`) status and main-frame attribution (`[main frame: mousedown on ...]`).
+  - Added `PaintHoldingForIframes` alongside `PaintHolding` in `--disable-features=...` to eliminate child-iframe pre-paint input suppression windows.
+- **Chromium `Page.getFrameOrigin` scrolled/nested OOPIF geometry (`_cdp/bridge.py`)**:
+  - Removed erroneous double subtraction of `window.scrollX`/`window.scrollY` from Blink's `DOM.getBoxModel` content quad (which is already in owner viewport coordinates) and composed full 2D affine transforms across nested OOPIF sessions using `session_root_frame`, fixing scrolled same-origin `hit_target` checks and scrolled/scaled nested OOPIF clicks and bounding boxes.
+
 ## [0.61.0] - 2026-12-04
 
 ### Added
