@@ -82,7 +82,7 @@ Window, Worker, ICU, and HTTP headers. On Chromium, the launcher sets process `T
 `localtime_r` (`document.lastModified`) agree. See
 [timezone and proxy mismatch](timezone-proxy-mismatch.md).
 
-## Session options (`preload_newtab`, `udp_stun_servers`, `binary_path`)
+## Session options (`preload_newtab`, `udp_stun_servers`, `binary_path`, `egress_drift`)
 
 - `preload_newtab=False`: disables Firefox's privileged `about:newtab` background
   preloading process when set explicitly (`None` leaves Firefox's default untouched).
@@ -90,6 +90,11 @@ Window, Worker, ICU, and HTTP headers. On Chromium, the launcher sets process `T
   Firefox sessions.
 - `binary_path`: pass an explicit local Firefox or Chromium executable path directly to
   `InvisiblePlaywright(binary_path=...)` or `launch_server(binary_path=...)`.
+- `egress_drift`: controls mid-session proxy egress drift checks (`"city"` by default:
+  allows IP shifts within the same country, same IANA timezone, and within 150 km of the
+  launch egress; `"timezone"`: same country and IANA timezone; `"strict"`: exact IP
+  equality; `"off"`: disable mid-session re-checks). Can also be set process-wide via
+  `INVPW_EGRESS_DRIFT`.
 
 ## Environment variables
 
@@ -99,6 +104,7 @@ reuse the verified cache on later runs. Every variable below is optional:
 | Variable | When you need it |
 |---|---|
 | `INVPW_BACKEND` | Default backend when `backend=` is omitted (`firefox` or `chromium`) |
+| `INVPW_EGRESS_DRIFT` | Default proxy egress drift policy when `egress_drift=` is omitted (`city`, `timezone`, `strict`, or `off`; default `city`) |
 | `INVISIBLE_PLAYWRIGHT_CACHE_DIR` | Relocate the Firefox engine and shared state cache (GeoIP database, font manifest); defaults to `~/.cache/invisible-playwright` |
 | `INVISIBLE_PLAYWRIGHT_ENGINE_DIR` | Separate read-only Firefox engine store from writable state directory |
 | `INVISIBLE_CHROMIUM_CACHE_DIR` | Relocate the cached Chromium release directory; defaults to `~/.cache/invisible-chromium` |

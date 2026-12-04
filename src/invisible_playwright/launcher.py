@@ -105,6 +105,7 @@ class InvisiblePlaywright(_session.CommonLaunch):
         udp_stun_servers: Optional[Sequence[str]] = None,
         preload_newtab: Optional[bool] = None,
         backend: Optional[str] = None,
+        egress_drift: Optional[str] = None,
     ) -> None:
         """
         Args:
@@ -182,6 +183,13 @@ class InvisiblePlaywright(_session.CommonLaunch):
                 across a window with nobody touching the mouse reads as
                 "this is a bot" to anyone glancing at the monitor. It is a
                 demo and debugging switch, not a stealth one.
+            egress_drift: Policy for mid-session proxy egress IP drift checks:
+                ``"city"`` (default — allows IP changes within the same country,
+                same IANA timezone, and within 150 km of launch egress),
+                ``"timezone"`` (same country and IANA timezone),
+                ``"strict"`` (exact IP match), or ``"off"`` (disable check).
+                When ``None``, reads ``INVPW_EGRESS_DRIFT`` or defaults to
+                ``"city"``.
         """
         # Constrain to int31 - Firefox's `zoom.stealth.fpp.hw_seed` and
         # related stealth prefs are declared as ``int32_t`` in
@@ -240,6 +248,7 @@ class InvisiblePlaywright(_session.CommonLaunch):
         # and a `pin` reached some of them and not the ones that decide what the
         # browser is told. The choice lives in `invisible_core`, once.
         self._backend: str = _session.resolve_backend(backend)
+        self._egress_drift: str = _session.resolve_egress_drift(egress_drift)
         if self._backend == "chromium":
             from ._cdp.engine import DesktopHardwareProfile
 
@@ -264,13 +273,16 @@ class InvisiblePlaywright(_session.CommonLaunch):
         # Proxy egress IP, discovered at launch (see __enter__): the guard
         # against drift compares it with the egress now. None without a proxy.
         self._webrtc_egress_ip: Optional[str] = None
+        #: Offline GeoIP snapshot of the launch egress IP (used as an immutable
+        #: anchor by geo-tolerant drift policies so small hops cannot step-drift).
+        self._egress_baseline_geo: Optional[_session.EgressGeo] = None
         #: The host network the engine reads, drawn from the seed.
         self._network_declared: str = _session.declared_network(self)
-        #: When the egress was last rechecked. Starts at 0 rather than at
-        #: `time.monotonic()`: the first context must be able to check
-        #: right away, because time may already have passed between launch
-        #: and the first page (a slow egress lookup, a binary to download).
-        self._ultimo_controllo_uscita: float = 0.0
+        #: When the egress was last rechecked. Starts at -inf rather than 0.0
+        #: or `time.monotonic()`: the first context must be able to check right
+        #: away even on a freshly booted VM/container whose monotonic clock is
+        #: under 120 s.
+        self._ultimo_controllo_uscita: float = float("-inf")
         #: Consecutive probes that did not respond. Reset by every
         #: successful check, so it counts the bursts and not the total.
         self._uscite_non_misurabili: int = 0
@@ -288,6 +300,15 @@ class InvisiblePlaywright(_session.CommonLaunch):
         self._timezone = _geo.timezone
         self._locale = _geo.locale
         self._webrtc_egress_ip = _geo.egress_ip
+        if (
+            self._proxy
+            and self._webrtc_egress_ip
+            and self._egress_drift
+            in (_session.EGRESS_DRIFT_CITY, _session.EGRESS_DRIFT_TIMEZONE)
+        ):
+            self._egress_baseline_geo = _session.lookup_egress_geo(
+                self._webrtc_egress_ip
+            )
         self._geolocation = _geo.geolocation_override()
         self._udp_exit = _geo.udp_exit
         # binary_path= never reaches ensure_binary(), so the engine check lives
@@ -449,24 +470,32 @@ class InvisiblePlaywright(_session.CommonLaunch):
         for the session's duration, that proxy is not sticky and is not fit
         for this purpose.
         """
-        if not self._proxy or not self._webrtc_egress_ip:
+        if (
+            self._egress_drift == _session.EGRESS_DRIFT_OFF
+            or not self._proxy
+            or not self._webrtc_egress_ip
+        ):
             return
         now = time.monotonic()
         if now - self._ultimo_controllo_uscita < self._INTERVALLO_CONTROLLO_USCITA_S:
             return
         self._ultimo_controllo_uscita = now
         outcome, current = _session.egress_ancora_valido(
-            self._proxy, self._webrtc_egress_ip)
+            self._proxy,
+            self._webrtc_egress_ip,
+            policy=self._egress_drift,
+            baseline_geo=self._egress_baseline_geo,
+        )
         if outcome == _session.USCITA_DERIVATA:
             raise _session.ProxyEgressDrifted(
-                "the proxy's egress IP changed during the session: "
-                "it was %s at launch, now it is %s. The timezone and the "
-                "locale still describe the first one, so from this moment "
-                "the page exits from one place and they say another. "
-                "This proxy does not hold the session sticky for the "
-                "required duration: use one that guarantees it, or "
+                "the proxy's egress IP changed during the session "
+                "(policy=%r): it was %s at launch, now it is %s. The "
+                "timezone and the locale still describe the first one, so "
+                "from this moment the page exits from one place and they "
+                "say another. This proxy does not hold the session sticky "
+                "for the required duration: use one that guarantees it, or "
                 "shorten the session."
-                % (self._webrtc_egress_ip, current))
+                % (self._egress_drift, self._webrtc_egress_ip, current))
         if outcome == _session.USCITA_NON_MISURABILE:
             # It is NOT "holding", and that is why there are three outcomes.
             # A probe that fails ONCE is the network; one that always fails

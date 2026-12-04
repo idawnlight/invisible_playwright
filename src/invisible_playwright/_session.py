@@ -21,13 +21,15 @@ the two classes is `await`, and nothing else belongs in this file.
 from __future__ import annotations
 
 import asyncio
+import math
 import os
 from ._cursor import (ENGINE_PYTHON,
                       enable_for as _enable_cursor_engine,
                       max_seconds_for as _cursor_max_seconds)
 from ._engine import resolve_executable
 from ._juggler.server import COMPOSED_PREF, MOTION_BUDGET_PREF, POINTER_PREF, SESSION_SEED_PREF, UDP_EXIT_PREF, UDP_STUN_PREF
-from typing import Any, Dict, Optional
+from pathlib import Path
+from typing import Any, Dict, NamedTuple, Optional
 
 from invisible_core import compose_session_prefs, context_geometry, make_virtual_display
 from invisible_core.launch import (FontManifestMismatch,
@@ -36,11 +38,30 @@ from invisible_core.launch import (FontManifestMismatch,
                                    verify_font_manifest)
 
 __all__ = ["BACKEND_ENV", "SUPPORTED_BACKENDS", "resolve_backend",
+           "EGRESS_DRIFT_ENV", "EGRESS_DRIFT_STRICT", "EGRESS_DRIFT_CITY",
+           "EGRESS_DRIFT_TIMEZONE", "EGRESS_DRIFT_OFF", "EGRESS_DRIFT_POLICIES",
+           "DEFAULT_EGRESS_DRIFT", "DEFAULT_EGRESS_DRIFT_CITY_KM",
+           "EgressGeo", "resolve_egress_drift", "lookup_egress_geo",
            "build_prefs", "true_headless_requested", "TRUE_HEADLESS_ENV",
-           "ProxyEgressDrifted", "egress_ancora_valido"]
+           "ProxyEgressDrifted", "ProxyEgressNonVerificabile",
+           "egress_ancora_valido"]
 
 BACKEND_ENV = "INVPW_BACKEND"
 SUPPORTED_BACKENDS = ("firefox", "chromium")
+
+EGRESS_DRIFT_ENV = "INVPW_EGRESS_DRIFT"
+EGRESS_DRIFT_STRICT = "strict"
+EGRESS_DRIFT_CITY = "city"
+EGRESS_DRIFT_TIMEZONE = "timezone"
+EGRESS_DRIFT_OFF = "off"
+EGRESS_DRIFT_POLICIES = (
+    EGRESS_DRIFT_STRICT,
+    EGRESS_DRIFT_CITY,
+    EGRESS_DRIFT_TIMEZONE,
+    EGRESS_DRIFT_OFF,
+)
+DEFAULT_EGRESS_DRIFT = EGRESS_DRIFT_CITY
+DEFAULT_EGRESS_DRIFT_CITY_KM = 150.0
 
 
 def resolve_backend(backend: Optional[str] = None) -> str:
@@ -49,6 +70,40 @@ def resolve_backend(backend: Optional[str] = None) -> str:
     if norm not in SUPPORTED_BACKENDS:
         raise ValueError(
             f"Unsupported backend {chosen!r}; expected one of {SUPPORTED_BACKENDS}"
+        )
+    return norm
+
+
+def resolve_egress_drift(policy: Optional[str] = None) -> str:
+    """Resolve and validate the mid-session proxy egress drift policy.
+
+    Tiers:
+      - ``"strict"``: exact egress IP equality.
+      - ``"city"`` (default): allow egress IP changes within the same country,
+        same IANA timezone, and within ``DEFAULT_EGRESS_DRIFT_CITY_KM`` (150 km)
+        of the launch egress location.
+      - ``"timezone"``: allow egress IP changes within the same country and
+        same IANA timezone (no distance limit).
+      - ``"off"``: skip mid-session egress drift checks.
+
+    When ``policy`` is ``None``, reads ``INVPW_EGRESS_DRIFT`` if set and
+    non-empty, otherwise falls back to ``DEFAULT_EGRESS_DRIFT`` (``"city"``).
+    """
+    if policy is None:
+        env_val = os.environ.get(EGRESS_DRIFT_ENV, "").strip()
+        if not env_val:
+            return DEFAULT_EGRESS_DRIFT
+        chosen: Any = env_val
+    else:
+        chosen = policy
+    if not isinstance(chosen, str):
+        raise ValueError(
+            f"Unsupported egress_drift {chosen!r}; expected one of {EGRESS_DRIFT_POLICIES}"
+        )
+    norm = chosen.strip().lower()
+    if norm not in EGRESS_DRIFT_POLICIES:
+        raise ValueError(
+            f"Unsupported egress_drift {chosen!r}; expected one of {EGRESS_DRIFT_POLICIES}"
         )
     return norm
 
@@ -353,9 +408,119 @@ USCITA_DERIVATA = "derivata"
 USCITA_NON_MISURABILE = "non_misurabile"
 
 
-def egress_ancora_valido(proxy: Optional[Dict[str, str]],
-                         atteso: Optional[str],
-                         *, timeout: int = 20) -> "tuple[str, Optional[str]]":
+class EgressGeo(NamedTuple):
+    """Offline GeoIP summary of a proxy egress IP for drift tolerance."""
+
+    country: Optional[str]
+    timezone: Optional[str]
+    latitude: Optional[float]
+    longitude: Optional[float]
+
+
+def _haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Great-circle distance in kilometers between two WGS84 points."""
+    phi1 = math.radians(lat1)
+    phi2 = math.radians(lat2)
+    dphi = math.radians(lat2 - lat1)
+    dlam = math.radians(lon2 - lon1)
+    a = (
+        math.sin(dphi / 2.0) ** 2
+        + math.cos(phi1) * math.cos(phi2) * math.sin(dlam / 2.0) ** 2
+    )
+    return 2.0 * 6371.0088 * math.asin(min(1.0, math.sqrt(a)))
+
+
+def _cached_geoip_mmdb_path() -> Optional[Path]:
+    """Return the local GeoIP MMDB path without making any network request."""
+    from invisible_core import _geo
+
+    return _geo.cached_geoip_mmdb_path()
+
+
+def lookup_egress_geo(ip: str) -> Optional[EgressGeo]:
+    """Resolve ``ip`` from the locally cached GeoIP MMDB without network I/O.
+
+    Returns ``None`` when no local database exists, the database cannot be read,
+    or ``ip`` has no record in the database.
+    """
+    try:
+        mmdb = _cached_geoip_mmdb_path()
+        if mmdb is None:
+            return None
+        from invisible_core import _geo
+
+        record = _geo._geo_record(ip, mmdb)
+    except Exception:
+        return None
+    if not record:
+        return None
+    cc_raw = (record.get("country") or {}).get("iso_code") or ""
+    country = cc_raw.strip().upper() or None
+    loc = record.get("location") or {}
+    tz_raw = loc.get("time_zone") or ""
+    timezone = tz_raw.strip() or None
+    lat_raw = loc.get("latitude")
+    lon_raw = loc.get("longitude")
+    if lat_raw is not None and lon_raw is not None:
+        try:
+            lat: Optional[float] = float(lat_raw)
+            lon: Optional[float] = float(lon_raw)
+        except (TypeError, ValueError):
+            lat, lon = None, None
+    else:
+        lat, lon = None, None
+    return EgressGeo(country=country, timezone=timezone, latitude=lat, longitude=lon)
+
+
+def _egress_within_tolerance(
+    atteso: str,
+    attuale: str,
+    policy: str,
+    *,
+    baseline_geo: Optional[EgressGeo] = None,
+    max_city_km: float = DEFAULT_EGRESS_DRIFT_CITY_KM,
+) -> bool:
+    """Whether ``attuale`` is acceptable relative to launch IP ``atteso`` under ``policy``."""
+    if attuale == atteso:
+        return True
+    if policy == EGRESS_DRIFT_STRICT:
+        return False
+    if policy == EGRESS_DRIFT_OFF:
+        return True
+
+    base = baseline_geo if baseline_geo is not None else lookup_egress_geo(atteso)
+    cur = lookup_egress_geo(attuale)
+    if base is None or cur is None:
+        return False
+    if not base.country or not cur.country or base.country != cur.country:
+        return False
+    if not base.timezone or not cur.timezone or base.timezone != cur.timezone:
+        return False
+    if policy == EGRESS_DRIFT_TIMEZONE:
+        return True
+    if policy == EGRESS_DRIFT_CITY:
+        if (
+            base.latitude is None
+            or base.longitude is None
+            or cur.latitude is None
+            or cur.longitude is None
+        ):
+            return False
+        return _haversine_km(
+            base.latitude, base.longitude, cur.latitude, cur.longitude
+        ) <= max_city_km
+    return False
+
+
+def egress_ancora_valido(
+    proxy: Optional[Dict[str, str]],
+    atteso: Optional[str],
+    *,
+    timeout: int = 20,
+    policy: str = DEFAULT_EGRESS_DRIFT,
+    baseline_geo: Optional[EgressGeo] = None,
+    max_city_km: float = DEFAULT_EGRESS_DRIFT_CITY_KM,
+) -> "tuple[str, Optional[str]]":
     """(outcome, current_ip), with outcome among the three `USCITA_*`.
 
     ⛔ THERE ARE THREE OUTCOMES BECAUSE TWO LIE. Until 2026-08-25 this function
@@ -381,18 +546,35 @@ def egress_ancora_valido(proxy: Optional[Dict[str, str]],
     because a probe that fails once is the network and one that always fails
     is blindness.
 
-    The case with no proxy or no expected value stays `USCITA_REGGE`, and it
-    is different from the other two: there is nothing to betray there, no
-    measurement was missed.
+    The case with no proxy, no expected value, or ``policy="off"`` stays
+    `USCITA_REGGE`, and it is different from the other two: there is nothing
+    to betray there, no measurement was missed.
+
+    Geo-tolerance policies compare against the launch egress (anchored by
+    ``baseline_geo`` when supplied, so repeated small hops cannot step-drift
+    out of the launch region):
+      - ``"strict"``: exact IP string equality.
+      - ``"city"`` (default): exact IP OR same country + same IANA timezone +
+        Haversine distance <= ``max_city_km`` (150 km).
+      - ``"timezone"``: exact IP OR same country + same IANA timezone.
+      - ``"off"``: skip the check altogether.
     """
-    if not proxy or not atteso:
+    resolved_policy = resolve_egress_drift(policy)
+    if resolved_policy == EGRESS_DRIFT_OFF or not proxy or not atteso:
         return USCITA_REGGE, None
     from invisible_core import _geo
     try:
         attuale = _geo.discover_egress_ip(proxy, timeout=timeout)
     except Exception:
         return USCITA_NON_MISURABILE, None
-    return (USCITA_REGGE if attuale == atteso else USCITA_DERIVATA), attuale
+    ok = _egress_within_tolerance(
+        atteso,
+        attuale,
+        resolved_policy,
+        baseline_geo=baseline_geo,
+        max_city_km=max_city_km,
+    )
+    return (USCITA_REGGE if ok else USCITA_DERIVATA), attuale
 
 
 class CommonLaunch:

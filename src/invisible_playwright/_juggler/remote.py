@@ -833,6 +833,7 @@ def launch_server(host: str = DEFAULT_HOST, port: int = 0, *,
                   on_engine_closed: Optional[Callable[[], None]] = None,
                   udp_stun_servers: Optional[List[str]] = None,
                   backend: Optional[str] = None,
+                  egress_drift: Optional[str] = None,
                   ) -> RemoteServer:
     """Launch ONE browser and serve it on a WebSocket; return when it listens
     and the browser is ready.
@@ -877,7 +878,8 @@ def launch_server(host: str = DEFAULT_HOST, port: int = 0, *,
         humanize=humanize, locale=locale, timezone=timezone,
         extra_prefs=extra_prefs, binary_path=binary_path,
         show_cursor=show_cursor, udp_stun_servers=udp_stun_servers,
-        preload_newtab=preload_newtab, backend=backend)
+        preload_newtab=preload_newtab, backend=backend,
+        egress_drift=egress_drift)
     notes: List[str] = []
     server = _SharedServer()
     endpoint: Optional[RemoteEndpoint] = None

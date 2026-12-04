@@ -131,9 +131,9 @@ def test_sync_dual_backend_stealth_navigation_and_isolation(
     ) as browser:
         assert browser.browser_type.name == backend
         if backend == "firefox":
-            assert browser.version == "161.0"
+            assert browser.version == "161.0.1"
         else:
-            assert browser.version == "158.0.8127.88"
+            assert browser.version == "158.0.8127.107"
 
         page = browser.new_page()
         page.goto(f"{parity_server}/")

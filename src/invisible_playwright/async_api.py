@@ -42,6 +42,7 @@ class InvisiblePlaywright(_session.CommonLaunch):
         udp_stun_servers: Optional[Sequence[str]] = None,
         preload_newtab: Optional[bool] = None,
         backend: Optional[str] = None,
+        egress_drift: Optional[str] = None,
     ) -> None:
         # See sync launcher: `zoom.stealth.fpp.hw_seed` is int32_t - clamp.
         # One place decides the seed, and a profile directory remembers it
@@ -82,6 +83,7 @@ class InvisiblePlaywright(_session.CommonLaunch):
         # No `fixed_gpu_class=` - see the note on the same call in `launcher.py`.
         # The GPU class is derived from the persona `invisible_core` chooses.
         self._backend: str = _session.resolve_backend(backend)
+        self._egress_drift: str = _session.resolve_egress_drift(egress_drift)
         if self._backend == "chromium":
             from ._cdp.engine import DesktopHardwareProfile
 
@@ -111,11 +113,14 @@ class InvisiblePlaywright(_session.CommonLaunch):
         # Proxy egress IP, discovered in __aenter__: the guard against drift
         # compares it with the egress now. None without a proxy.
         self._webrtc_egress_ip: Optional[str] = None
+        #: Offline GeoIP snapshot of the launch egress IP (immutable anchor for
+        #: geo-tolerant drift policies so small hops cannot step-drift).
+        self._egress_baseline_geo: Optional[_session.EgressGeo] = None
         #: The host network the engine reads, drawn from the seed.
         self._network_declared: str = _session.declared_network(self)
-        #: See the twin in `launcher.py`: starts at 0 because the first
-        #: context must be able to check right away.
-        self._ultimo_controllo_uscita: float = 0.0
+        #: See the twin in `launcher.py`: starts at -inf because the first
+        #: context must be able to check right away even on a freshly booted VM.
+        self._ultimo_controllo_uscita: float = float("-inf")
         #: Consecutive probes that got no response. Reset by every
         #: successful check, so it counts bursts, not the total.
         self._uscite_non_misurabili: int = 0
@@ -135,6 +140,15 @@ class InvisiblePlaywright(_session.CommonLaunch):
         self._timezone = _geo.timezone
         self._locale = _geo.locale
         self._webrtc_egress_ip = _geo.egress_ip
+        if (
+            self._proxy
+            and self._webrtc_egress_ip
+            and self._egress_drift
+            in (_session.EGRESS_DRIFT_CITY, _session.EGRESS_DRIFT_TIMEZONE)
+        ):
+            self._egress_baseline_geo = await asyncio.to_thread(
+                _session.lookup_egress_geo, self._webrtc_egress_ip
+            )
         self._geolocation = _geo.geolocation_override()
         self._udp_exit = _geo.udp_exit
         # binary_path= never reaches ensure_binary(), so the engine check lives
@@ -219,26 +233,34 @@ class InvisiblePlaywright(_session.CommonLaunch):
     async def _assert_uscita_invariata(self) -> None:
         """Rejects if the egress IP has changed since launch. See the
         sync twin in `launcher.py` for why it does not update on the fly."""
-        if not self._proxy or not self._webrtc_egress_ip:
+        if (
+            self._egress_drift == _session.EGRESS_DRIFT_OFF
+            or not self._proxy
+            or not self._webrtc_egress_ip
+        ):
             return
         now = time.monotonic()
         if now - self._ultimo_controllo_uscita < self._INTERVALLO_CONTROLLO_USCITA_S:
             return
         self._ultimo_controllo_uscita = now
         # Discovery is synchronous and hits the network: must not block the loop.
-        outcome, current = await asyncio.get_running_loop().run_in_executor(
-            None, _session.egress_ancora_valido, self._proxy,
-            self._webrtc_egress_ip)
+        outcome, current = await asyncio.to_thread(
+            _session.egress_ancora_valido,
+            self._proxy,
+            self._webrtc_egress_ip,
+            policy=self._egress_drift,
+            baseline_geo=self._egress_baseline_geo,
+        )
         if outcome == _session.USCITA_DERIVATA:
             raise _session.ProxyEgressDrifted(
-                "the proxy's egress IP changed during the session: "
-                "at launch it was %s, now it is %s. The timezone and the "
-                "locale still describe the first one, so from this moment "
-                "the page exits from one place and they say another. "
-                "This proxy does not hold the session sticky for "
-                "the required duration: use one that guarantees it, or "
+                "the proxy's egress IP changed during the session "
+                "(policy=%r): at launch it was %s, now it is %s. The "
+                "timezone and the locale still describe the first one, so "
+                "from this moment the page exits from one place and they "
+                "say another. This proxy does not hold the session sticky "
+                "for the required duration: use one that guarantees it, or "
                 "shorten the session."
-                % (self._webrtc_egress_ip, current))
+                % (self._egress_drift, self._webrtc_egress_ip, current))
         if outcome == _session.USCITA_NON_MISURABILE:
             # This is NOT "holds", which is why there are three outcomes. A
             # probe that fails ONCE is the network; one that always fails is

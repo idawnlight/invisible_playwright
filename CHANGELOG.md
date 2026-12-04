@@ -4,6 +4,19 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.61.0] - 2026-12-04
+
+### Added
+- **Geo-tolerant proxy egress drift policy (`egress_drift`, default `"city"`)**:
+  - Added `egress_drift=` on sync/async `InvisiblePlaywright` and `launch_server` (plus `INVPW_EGRESS_DRIFT` env override) supporting four tiers: `"city"` (default — allows egress IP changes within the same country, same IANA timezone, and within 150 km of launch egress via offline cached GeoIP MMDB with zero extra network calls and an immutable launch baseline to prevent step-drift), `"timezone"` (same country and IANA timezone), `"strict"` (exact IP string match), and `"off"` (disable mid-session re-checks).
+
+### Changed
+- **Upgraded Firefox engine to Firefox 161.0.1 (`firefox-161.0.1-r1`, paired with `invisible_core 161.85.1`)**:
+  - Updated to `FIREFOX_161_0_1_RELEASE` (`33d569888c777e03a147c8318550602589eca55d`) with all stealth, WebRTC UDP proxy, and Juggler patches intact.
+  - Absorbed `invisible_core` improvements: OS file-lock owned session & download staging directories (preventing cross-PID-namespace `/tmp` cleanup races), Windows 11 system palette `#0078D4` (`Highlight`/`SelectedItem`), `_gen_protocol` site-packages write guard, and `cached_geoip_mmdb_path()`.
+- **Upgraded Chromium engine to Chromium 158.0.8127.107 (`chromium-158.0.8127.107-r1`)**:
+  - Updated `_cdp/seal.json` from `chromium-158.0.8127.88-r1` to Linux Stable `158.0.8127.107` (`03768130ff041b65ae5b9ec12e4f1902756ffb44`) with all desktop hardware, WebGL, CDP stealth, and V8 `Isolate::DefaultLocale` thread-safety patches (`dcheck_always_on = false`).
+
 ## [0.60.0] - 2026-11-30
 
 ### Changed
