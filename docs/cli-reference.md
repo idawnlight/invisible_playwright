@@ -44,7 +44,7 @@ check with zero network traffic.
 ## `version`
 
 ```text
-invisible_playwright 0.61.1
+invisible_playwright 0.61.2
 invisible_core       161.85.1   (declared: ==161.85.1)
 engine               firefox-161.0.1-r1  Firefox 161.0.1  build 20261204060000
 seal                 ef40bbf3f7e7  [.../invisible_core/seal.json]

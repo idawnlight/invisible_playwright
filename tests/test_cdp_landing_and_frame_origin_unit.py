@@ -205,3 +205,151 @@ def test_get_frame_origin_uses_viewport_box_model_and_composes_nested_affine() -
     assert abs(orig["ex"]["y"] - 0.0) < 1e-6
     assert abs(orig["ey"]["x"] - 0.0) < 1e-6
     assert abs(orig["ey"]["y"] - 1.2) < 1e-6
+
+
+def test_page_screenshot_omits_capture_beyond_viewport_for_in_viewport_clips() -> None:
+    def _handler(method: str, params: Dict[str, Any], session: Optional[str]) -> Dict[str, Any]:
+        if method == "Runtime.evaluate":
+            # Scrolled viewport (120, 450), full innerWidth/innerHeight including scrollbars
+            return {"result": {"value": {"sx": 120, "sy": 450, "iw": 1272, "ih": 709}}}
+        if method == "Page.captureScreenshot":
+            return {"data": "iVBORw=="}
+        return {}
+
+    raw = _FakeRawPipe(_handler)
+    conn, _state = _make_bridge(raw)
+
+    # 1. Default viewport clip (scrolled, includes 15px scrollbar width) -> False
+    conn._send_page_command(
+        "main-sid",
+        "Page.screenshot",
+        {"mimeType": "image/png", "clip": {"x": 120, "y": 450, "width": 1272, "height": 709}},
+        timeout=5.0,
+    )
+    # 2. Sub-clip inside scrolled viewport (with sub-pixel float rounding) -> False
+    conn._send_page_command(
+        "main-sid",
+        "Page.screenshot",
+        {"mimeType": "image/png", "clip": {"x": 119.7, "y": 500.2, "width": 300, "height": 200}},
+        timeout=5.0,
+    )
+    # 3. Full-page clip taller than viewport -> True
+    conn._send_page_command(
+        "main-sid",
+        "Page.screenshot",
+        {"mimeType": "image/png", "clip": {"x": 0, "y": 0, "width": 1272, "height": 1800}},
+        timeout=5.0,
+    )
+    # 4. Clip above current scroll position -> True
+    conn._send_page_command(
+        "main-sid",
+        "Page.screenshot",
+        {"mimeType": "image/png", "clip": {"x": 120, "y": 100, "width": 200, "height": 200}},
+        timeout=5.0,
+    )
+
+    shots = [p for m, p, _ in raw.sent if m == "Page.captureScreenshot"]
+    assert [s["captureBeyondViewport"] for s in shots] == [False, False, True, True]
+
+
+def test_page_screenshot_falls_back_to_layout_metrics_when_utility_ctx_absent() -> None:
+    def _handler(method: str, params: Dict[str, Any], session: Optional[str]) -> Dict[str, Any]:
+        if method == "Page.getLayoutMetrics":
+            return {"cssLayoutViewport": {"pageX": 0, "pageY": 0, "clientWidth": 800, "clientHeight": 600}}
+        if method == "Page.captureScreenshot":
+            return {"data": "iVBORw=="}
+        return {}
+
+    raw = _FakeRawPipe(_handler)
+    conn, state = _make_bridge(raw)
+    state.utility_contexts.clear()
+
+    conn._send_page_command(
+        "main-sid",
+        "Page.screenshot",
+        {"mimeType": "image/png", "clip": {"x": 10, "y": 10, "width": 400, "height": 300}},
+        timeout=5.0,
+    )
+    conn._send_page_command(
+        "main-sid",
+        "Page.screenshot",
+        {"mimeType": "image/png", "clip": {"x": 0, "y": 0, "width": 800, "height": 1200}},
+        timeout=5.0,
+    )
+    shots = [p for m, p, _ in raw.sent if m == "Page.captureScreenshot"]
+    assert [s["captureBeyondViewport"] for s in shots] == [False, True]
+
+
+def test_beyond_viewport_screenshot_excludes_concurrent_async_mouse_input() -> None:
+    shot_entered = threading.Event()
+    release_shot = threading.Event()
+    order: List[str] = []
+
+    class _ConcurrentFakePipe(_FakeRawPipe):
+        def send_async(
+            self,
+            method: str,
+            params: Optional[Dict[str, Any]] = None,
+            *,
+            session: Optional[str] = None,
+            on_done: Any = None,
+        ):
+            self.sent.append((method, dict(params or {}), session))
+            order.append(f"async:{method}")
+            if on_done is not None:
+                on_done()
+
+            class _Done:
+                def wait(self, timeout=30.0):
+                    return {}
+
+            return _Done()
+
+    def _handler(method: str, params: Dict[str, Any], session: Optional[str]) -> Dict[str, Any]:
+        if method == "Runtime.evaluate":
+            return {"result": {"value": {"sx": 0, "sy": 0, "iw": 800, "ih": 600}}}
+        if method == "Page.captureScreenshot":
+            order.append("shot:start")
+            shot_entered.set()
+            assert release_shot.wait(timeout=5.0)
+            order.append("shot:end")
+            return {"data": "iVBORw=="}
+        return {}
+
+    raw = _ConcurrentFakePipe(_handler)
+    conn, state = _make_bridge(raw)
+    conn.delivered = 1
+
+    t_shot = threading.Thread(
+        target=lambda: conn._send_page_command(
+            "main-sid",
+            "Page.screenshot",
+            {"mimeType": "image/png", "clip": {"x": 0, "y": 0, "width": 800, "height": 2000}},
+            timeout=5.0,
+        )
+    )
+    t_shot.start()
+    assert shot_entered.wait(timeout=5.0)
+
+    mouse_done = threading.Event()
+
+    def _send_mouse() -> None:
+        conn.send_async(
+            "Page.dispatchMouseEvent",
+            {"type": "mousedown", "x": 100, "y": 100, "button": 0, "buttons": 1, "clickCount": 1},
+            session="main-sid",
+        )
+        mouse_done.set()
+
+    t_mouse = threading.Thread(target=_send_mouse)
+    t_mouse.start()
+    # Mouse must stay blocked while captureBeyondViewport=True screenshot holds mutator gate
+    assert not mouse_done.wait(timeout=0.05)
+
+    release_shot.set()
+    t_shot.join(timeout=5.0)
+    t_mouse.join(timeout=5.0)
+    assert mouse_done.is_set()
+    assert order == ["shot:start", "shot:end", "async:Input.dispatchMouseEvent"]
+    assert state.vp_mutating is False
+    assert state.vp_readers == 0

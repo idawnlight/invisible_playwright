@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import collections
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 import json
 import math
@@ -583,7 +584,9 @@ class _RawPending:
     def wait(self, timeout: Optional[float] = 30.0) -> Dict[str, Any]:
         if not self._done.wait(timeout=timeout):
             with self._pipe._lock:
-                self._pipe._pending.pop(self._msg_id, None)
+                popped = self._pipe._pending.pop(self._msg_id, None)
+            if popped is not None and popped[4] is not None:
+                popped[4]()
             raise juggler_conn.ReplyTimeout(
                 f"{self.method} timed out after {timeout:.1f}s"
             )
@@ -661,7 +664,14 @@ class _RawCDPPipe:
         self._lock = threading.Lock()
         self._next_id = 0
         self._pending: Dict[
-            int, tuple[threading.Event, List[Any], str, Optional[str]]
+            int,
+            tuple[
+                threading.Event,
+                List[Any],
+                str,
+                Optional[str],
+                Optional[Callable[[], None]],
+            ],
         ] = {}
         self._callbacks: Dict[int, Callable[[Dict[str, Any]], None]] = {}
         self.closed = False
@@ -698,23 +708,28 @@ class _RawCDPPipe:
         params: Optional[Dict[str, Any]] = None,
         *,
         session: Optional[str] = None,
+        on_done: Optional[Callable[[], None]] = None,
     ) -> _RawPending:
         done = threading.Event()
         box: List[Any] = []
         with self._lock:
             if self.closed:
+                if on_done is not None:
+                    on_done()
                 raise juggler_conn.TargetClosedError(
                     f"Target page, context or browser has been closed ({method})"
                 )
             self._next_id += 1
             msg_id = self._next_id
-            self._pending[msg_id] = (done, box, method, session)
+            self._pending[msg_id] = (done, box, method, session, on_done)
 
         try:
             self._write_frame(msg_id, method, params, session)
         except OSError as exc:
             with self._lock:
-                self._pending.pop(msg_id, None)
+                popped = self._pending.pop(msg_id, None)
+            if popped is not None and popped[4] is not None:
+                popped[4]()
             raise juggler_conn.TargetClosedError(
                 f"Browser pipe closed while sending {method}: {exc}"
             ) from exc
@@ -791,12 +806,14 @@ class _RawCDPPipe:
                 waiter = self._pending.pop(msg_id, None)
                 cb = self._callbacks.pop(msg_id, None)
             if waiter is not None:
-                done, box, _, _ = waiter
+                done, box, _, _, on_done = waiter
                 if "error" in msg:
                     box.append(("error", msg["error"]))
                 else:
                     box.append(("ok", msg.get("result") or {}))
                 done.set()
+                if on_done is not None:
+                    on_done()
             elif cb is not None and "error" not in msg:
                 try:
                     cb(msg.get("result") or {})
@@ -810,34 +827,42 @@ class _RawCDPPipe:
     def resolve_pending_inputs(self, session: Optional[str]) -> None:
         if not session:
             return
-        matched: List[tuple[threading.Event, List[Any]]] = []
+        matched: List[
+            tuple[threading.Event, List[Any], Optional[Callable[[], None]]]
+        ] = []
         with self._lock:
-            for mid, (done, box, mname, sid) in list(self._pending.items()):
+            for mid, (done, box, mname, sid, on_done) in list(self._pending.items()):
                 if sid == session and mname.startswith("Input."):
                     self._pending.pop(mid, None)
-                    matched.append((done, box))
-        for done, box in matched:
+                    matched.append((done, box, on_done))
+        for done, box, on_done in matched:
             if not box:
                 box.append(("ok", {}))
             done.set()
+            if on_done is not None:
+                on_done()
 
     def fail_sessions_pending(
         self, sessions: set[str], reason: str, *, closed: bool = False
     ) -> None:
         if not sessions:
             return
-        matched: List[tuple[threading.Event, List[Any]]] = []
+        matched: List[
+            tuple[threading.Event, List[Any], Optional[Callable[[], None]]]
+        ] = []
         with self._lock:
-            for mid, (done, box, _mname, sid) in list(self._pending.items()):
+            for mid, (done, box, _mname, sid, on_done) in list(self._pending.items()):
                 if sid is not None and sid in sessions:
                     self._pending.pop(mid, None)
-                    matched.append((done, box))
+                    matched.append((done, box, on_done))
         payload: Any = reason if closed else {"message": reason}
         kind = "closed" if closed else "error"
-        for done, box in matched:
+        for done, box, on_done in matched:
             if not box:
                 box.append((kind, payload))
             done.set()
+            if on_done is not None:
+                on_done()
 
     def _fail_pending(self, reason: str) -> None:
         with self._lock:
@@ -845,10 +870,12 @@ class _RawCDPPipe:
             pending = list(self._pending.values())
             self._pending.clear()
             self._callbacks.clear()
-        for done, box, _, _ in pending:
+        for done, box, _, _, on_done in pending:
             if not box:
                 box.append(("closed", reason))
             done.set()
+            if on_done is not None:
+                on_done()
 
     def close(self) -> None:
         with self._write_lock:
@@ -978,6 +1005,12 @@ class _PageSessionState:
     held_key_modifiers: Dict[str, int] = field(default_factory=dict)
     # CDP session_ids whose renderer crashed and has not yet committed a recovery navigation
     crashed_sessions: set[str] = field(default_factory=set)
+    # Per-page viewport-mutation gate: excludes pointer/geometry reads from
+    # Page.captureScreenshot(captureBeyondViewport=True) (which transiently
+    # collapses Chromium's renderer viewport to 1x1) and setViewportSize.
+    vp_cv: threading.Condition = field(default_factory=threading.Condition)
+    vp_mutating: bool = False
+    vp_readers: int = 0
     ready_emitted: bool = False
     dialog_open: bool = False
     window_opened_seq: int = 0
@@ -1695,6 +1728,127 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
 
         return None
 
+    def _acquire_vp_reader(self, state: _PageSessionState) -> Callable[[], None]:
+        with state.vp_cv:
+            while state.vp_mutating:
+                state.vp_cv.wait()
+            state.vp_readers += 1
+        released = False
+
+        def _release() -> None:
+            nonlocal released
+            with state.vp_cv:
+                if released:
+                    return
+                released = True
+                if state.vp_readers > 0:
+                    state.vp_readers -= 1
+                if state.vp_readers == 0:
+                    state.vp_cv.notify_all()
+
+        return _release
+
+    @contextmanager
+    def _vp_reader(self, state: _PageSessionState):
+        release = self._acquire_vp_reader(state)
+        try:
+            yield
+        finally:
+            release()
+
+    @contextmanager
+    def _vp_mutator(self, state: _PageSessionState):
+        with state.vp_cv:
+            while state.vp_mutating or state.vp_readers > 0:
+                state.vp_cv.wait()
+            state.vp_mutating = True
+        try:
+            yield
+        finally:
+            with state.vp_cv:
+                state.vp_mutating = False
+                state.vp_cv.notify_all()
+
+    def _clip_needs_beyond_viewport(
+        self,
+        state: _PageSessionState,
+        session_id: str,
+        clip: Dict[str, Any],
+        *,
+        timeout: Optional[float],
+    ) -> bool:
+        """Return True only when `clip` (document CSS coordinates) extends
+        outside the currently visible viewport.
+
+        Chromium's `Page.captureScreenshot(..., captureBeyondViewport=True)`
+        transiently collapses the renderer viewport to 1x1 (firing real
+        `window.resize` events and misrouting concurrent same-origin iframe
+        `mousePressed` hits onto main-frame `<html>`). Omitting it whenever
+        the clip fits within the live viewport avoids both defects while
+        preserving identical document-coordinate cropping.
+        """
+        cw = float(clip.get("width", 0.0))
+        ch = float(clip.get("height", 0.0))
+        if cw <= 0.0 or ch <= 0.0:
+            return False
+        cx = float(clip.get("x", 0.0))
+        cy = float(clip.get("y", 0.0))
+
+        sx = sy = iw = ih = None
+        util_ctx = state.utility_contexts.get(state.main_frame_id)
+        if util_ctx:
+            try:
+                u_sid, u_int = self._parse_util_ctx(state, util_ctx)
+                v_res = self._raw.send(
+                    "Runtime.evaluate",
+                    {
+                        "expression": (
+                            "({sx: window.scrollX, sy: window.scrollY,"
+                            " iw: window.innerWidth, ih: window.innerHeight})"
+                        ),
+                        "contextId": u_int,
+                        "returnByValue": True,
+                    },
+                    session=u_sid,
+                    timeout=min(float(timeout), 5.0) if timeout is not None else 5.0,
+                )
+                val = (v_res.get("result") or {}).get("value")
+                if isinstance(val, dict) and val.get("iw") and val.get("ih"):
+                    sx = float(val["sx"])
+                    sy = float(val["sy"])
+                    iw = float(val["iw"])
+                    ih = float(val["ih"])
+            except (juggler_conn.TargetClosedError, juggler_conn.ProtocolError):
+                pass
+
+        if iw is None or ih is None:
+            try:
+                lm = self._raw.send(
+                    "Page.getLayoutMetrics",
+                    {},
+                    session=session_id,
+                    timeout=min(float(timeout), 5.0) if timeout is not None else 5.0,
+                )
+                vp = lm.get("cssLayoutViewport") or lm.get("cssVisualViewport") or {}
+                if vp.get("clientWidth") and vp.get("clientHeight"):
+                    sx = float(vp.get("pageX", 0.0))
+                    sy = float(vp.get("pageY", 0.0))
+                    iw = float(vp["clientWidth"])
+                    ih = float(vp["clientHeight"])
+            except (juggler_conn.TargetClosedError, juggler_conn.ProtocolError):
+                pass
+
+        if sx is None or sy is None or iw is None or ih is None:
+            return True
+        eps = 0.5
+        inside = (
+            cx >= sx - eps
+            and cy >= sy - eps
+            and (cx + cw) <= (sx + iw) + eps
+            and (cy + ch) <= (sy + ih) + eps
+        )
+        return not inside
+
     def send_async(
         self,
         method: str,
@@ -1708,15 +1862,34 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                 is_crashed = st is not None and session in st.crashed_sessions
             if is_crashed:
                 raise juggler_conn.ProtocolError(f"{method}: Target crashed")
-            direct = self._build_cdp_input_command(session, method, p)
-            if direct is not None:
-                cdp_method, cdp_params, transform = direct
-                raw_handle = self._raw.send_async(
-                    cdp_method, cdp_params, session=session
-                )
-                return _CDPPendingReply(
-                    self, raw_pending=raw_handle, transform=transform
-                )
+            needs_vp_guard = (
+                st is not None
+                and method in ("Page.dispatchMouseEvent", "Page.dispatchWheelEvent")
+            )
+            release_vp = self._acquire_vp_reader(st) if needs_vp_guard else None
+            try:
+                direct = self._build_cdp_input_command(session, method, p)
+                if direct is not None:
+                    cdp_method, cdp_params, transform = direct
+                    raw_handle = (
+                        self._raw.send_async(
+                            cdp_method,
+                            cdp_params,
+                            session=session,
+                            on_done=release_vp,
+                        )
+                        if release_vp is not None
+                        else self._raw.send_async(
+                            cdp_method, cdp_params, session=session
+                        )
+                    )
+                    release_vp = None
+                    return _CDPPendingReply(
+                        self, raw_pending=raw_handle, transform=transform
+                    )
+            finally:
+                if release_vp is not None:
+                    release_vp()
 
         done = threading.Event()
         box: List[Any] = []
@@ -4250,17 +4423,20 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
         if method == "Page.setViewportSize":
             vp = p.get("viewportSize")
             if vp:
-                self._raw.send(
-                    "Emulation.setDeviceMetricsOverride",
-                    {
-                        "width": int(vp["width"]),
-                        "height": int(vp["height"]),
-                        "deviceScaleFactor": state.dpr,
-                        "mobile": False,
-                    },
-                    session=session_id,
-                    timeout=timeout,
-                )
+                ctx = self._get_ctx(state.context_id)
+                is_mobile = bool((ctx.viewport or {}).get("isMobile", False))
+                with self._vp_mutator(state):
+                    self._raw.send(
+                        "Emulation.setDeviceMetricsOverride",
+                        {
+                            "width": int(vp["width"]),
+                            "height": int(vp["height"]),
+                            "deviceScaleFactor": state.dpr,
+                            "mobile": is_mobile,
+                        },
+                        session=session_id,
+                        timeout=timeout,
+                    )
             return {}
 
         if method == "Page.setEmulatedMedia":
@@ -4295,19 +4471,32 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
             clip = dict(p["clip"])
             scale = (1.0 / state.dpr) if p.get("omitDeviceScaleFactor") else 1.0
             clip["scale"] = scale
-            cap_params: Dict[str, Any] = {
-                "format": fmt,
-                "clip": clip,
-                "captureBeyondViewport": True,
-            }
-            if p.get("quality") is not None and fmt == "jpeg":
-                cap_params["quality"] = int(p["quality"])
-            res = self._raw.send(
-                "Page.captureScreenshot",
-                cap_params,
-                session=session_id,
-                timeout=timeout,
-            )
+            with self._vp_reader(state):
+                beyond = self._clip_needs_beyond_viewport(
+                    state, session_id, clip, timeout=timeout
+                )
+                cap_params: Dict[str, Any] = {
+                    "format": fmt,
+                    "clip": clip,
+                    "captureBeyondViewport": beyond,
+                }
+                if p.get("quality") is not None and fmt == "jpeg":
+                    cap_params["quality"] = int(p["quality"])
+                if not beyond:
+                    res = self._raw.send(
+                        "Page.captureScreenshot",
+                        cap_params,
+                        session=session_id,
+                        timeout=timeout,
+                    )
+                    return {"data": res.get("data") or ""}
+            with self._vp_mutator(state):
+                res = self._raw.send(
+                    "Page.captureScreenshot",
+                    cap_params,
+                    session=session_id,
+                    timeout=timeout,
+                )
             return {"data": res.get("data") or ""}
 
         if method == "Page.startScreencast":
@@ -4361,12 +4550,13 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
             s_params: Dict[str, Any] = {"objectId": oid}
             if p.get("rect") is not None:
                 s_params["rect"] = p["rect"]
-            self._raw.send(
-                "DOM.scrollIntoViewIfNeeded",
-                s_params,
-                session=obj_sid,
-                timeout=timeout,
-            )
+            with self._vp_reader(state):
+                self._raw.send(
+                    "DOM.scrollIntoViewIfNeeded",
+                    s_params,
+                    session=obj_sid,
+                    timeout=timeout,
+                )
             return {}
 
         if method == "Page.getFrameOrigin":
@@ -4378,143 +4568,144 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                     "ex": {"x": 1.0, "y": 0.0},
                     "ey": {"x": 0.0, "y": 1.0},
                 }
-            try:
-                owner = None
-                owner_sid = session_id
-                for cand_sid in [session_id, *list(state.child_sessions)]:
-                    try:
-                        owner = self._raw.send(
-                            "DOM.getFrameOwner",
-                            {"frameId": fid},
-                            session=cand_sid,
-                            timeout=timeout,
-                        )
-                        owner_sid = cand_sid
-                        break
-                    except juggler_conn.ProtocolError:
-                        continue
-                if owner is not None:
-                    backend_id = owner["backendNodeId"]
-                    box = self._raw.send(
-                        "DOM.getBoxModel",
-                        {"backendNodeId": backend_id},
-                        session=owner_sid,
-                        timeout=timeout,
-                    )
-                    content = (box.get("model") or {}).get("content") or []
-                    if len(content) >= 8:
-                        x1, y1, x2, y2, _x3, _y3, x4, y4 = (
-                            float(v) for v in content[:8]
-                        )
-                        # DOM.getBoxModel returns coordinates already in owner_sid's
-                        # root-frame viewport space (matches getBoundingClientRect).
-                        # When the owner lives inside an OOPIF session, compose with
-                        # that parent OOPIF's affine transform into main-frame space.
-                        p_ox, p_oy = 0.0, 0.0
-                        p_ex_x, p_ex_y = 1.0, 0.0
-                        p_ey_x, p_ey_y = 0.0, 1.0
-                        if owner_sid != session_id:
-                            parent_fid = state.session_root_frame.get(owner_sid) or next(
-                                (
-                                    pfid
-                                    for pfid, psid in state.frame_sessions.items()
-                                    if psid == owner_sid
-                                ),
-                                None,
-                            )
-                            if parent_fid and parent_fid != state.main_frame_id:
-                                p_orig = self._send_page_command(
-                                    session_id,
-                                    "Page.getFrameOrigin",
-                                    {"frameId": parent_fid},
-                                    timeout=timeout,
-                                )
-                                p_ox = float(p_orig.get("x") or 0.0)
-                                p_oy = float(p_orig.get("y") or 0.0)
-                                p_ex = p_orig.get("ex") or {}
-                                p_ey = p_orig.get("ey") or {}
-                                p_ex_x = float(p_ex.get("x", 1.0))
-                                p_ex_y = float(p_ex.get("y", 0.0))
-                                p_ey_x = float(p_ey.get("x", 0.0))
-                                p_ey_y = float(p_ey.get("y", 1.0))
-
-                        util_ctx = state.utility_contexts.get(fid)
-                        cw, ch = 0.0, 0.0
-                        if util_ctx:
-                            u_sid, u_int = self._parse_util_ctx(state, util_ctx)
-                            d_res = self._raw.send(
-                                "Runtime.evaluate",
-                                {
-                                    "expression": "({w: window.innerWidth, h: window.innerHeight})",
-                                    "contextId": u_int,
-                                    "returnByValue": True,
-                                },
-                                session=u_sid,
+            with self._vp_reader(state):
+                try:
+                    owner = None
+                    owner_sid = session_id
+                    for cand_sid in [session_id, *list(state.child_sessions)]:
+                        try:
+                            owner = self._raw.send(
+                                "DOM.getFrameOwner",
+                                {"frameId": fid},
+                                session=cand_sid,
                                 timeout=timeout,
                             )
-                            d_val = ((d_res.get("result") or {}).get("value")) or {}
-                            cw = float(d_val.get("w") or 0.0)
-                            ch = float(d_val.get("h") or 0.0)
-                        if cw <= 0:
-                            cw = max(math.hypot(x2 - x1, y2 - y1), 1.0)
-                        if ch <= 0:
-                            ch = max(math.hypot(x4 - x1, y4 - y1), 1.0)
-                        c_ex_x, c_ex_y = (x2 - x1) / cw, (y2 - y1) / cw
-                        c_ey_x, c_ey_y = (x4 - x1) / ch, (y4 - y1) / ch
-                        return {
-                            "x": p_ox + x1 * p_ex_x + y1 * p_ey_x,
-                            "y": p_oy + x1 * p_ex_y + y1 * p_ey_y,
-                            "ex": {
-                                "x": c_ex_x * p_ex_x + c_ex_y * p_ey_x,
-                                "y": c_ex_x * p_ex_y + c_ex_y * p_ey_y,
-                            },
-                            "ey": {
-                                "x": c_ey_x * p_ex_x + c_ey_y * p_ey_x,
-                                "y": c_ey_x * p_ex_y + c_ey_y * p_ey_y,
-                            },
-                        }
-            except (juggler_conn.TargetClosedError, juggler_conn.ProtocolError):
-                pass
-            util_ctx = state.utility_contexts.get(fid)
-            if util_ctx:
-                u_sid, u_int = self._parse_util_ctx(state, util_ctx)
-                fallback_expr = (
-                    "(() => {"
-                    "  let x = 0, y = 0, w = window;"
-                    "  while (w.frameElement) {"
-                    "    const fe = w.frameElement;"
-                    "    const r = fe.getBoundingClientRect();"
-                    "    const s = w.parent.getComputedStyle(fe);"
-                    "    x += r.left + fe.clientLeft + (parseFloat(s.paddingLeft) || 0);"
-                    "    y += r.top + fe.clientTop + (parseFloat(s.paddingTop) || 0);"
-                    "    w = w.parent;"
-                    "  }"
-                    "  return {x, y};"
-                    "})()"
-                )
-                f_res = self._raw.send(
-                    "Runtime.evaluate",
-                    {
-                        "expression": fallback_expr,
-                        "contextId": u_int,
-                        "returnByValue": True,
-                    },
-                    session=u_sid,
-                    timeout=timeout,
-                )
-                f_val = ((f_res.get("result") or {}).get("value")) or {}
+                            owner_sid = cand_sid
+                            break
+                        except juggler_conn.ProtocolError:
+                            continue
+                    if owner is not None:
+                        backend_id = owner["backendNodeId"]
+                        box = self._raw.send(
+                            "DOM.getBoxModel",
+                            {"backendNodeId": backend_id},
+                            session=owner_sid,
+                            timeout=timeout,
+                        )
+                        content = (box.get("model") or {}).get("content") or []
+                        if len(content) >= 8:
+                            x1, y1, x2, y2, _x3, _y3, x4, y4 = (
+                                float(v) for v in content[:8]
+                            )
+                            # DOM.getBoxModel returns coordinates already in owner_sid's
+                            # root-frame viewport space (matches getBoundingClientRect).
+                            # When the owner lives inside an OOPIF session, compose with
+                            # that parent OOPIF's affine transform into main-frame space.
+                            p_ox, p_oy = 0.0, 0.0
+                            p_ex_x, p_ex_y = 1.0, 0.0
+                            p_ey_x, p_ey_y = 0.0, 1.0
+                            if owner_sid != session_id:
+                                parent_fid = state.session_root_frame.get(owner_sid) or next(
+                                    (
+                                        pfid
+                                        for pfid, psid in state.frame_sessions.items()
+                                        if psid == owner_sid
+                                    ),
+                                    None,
+                                )
+                                if parent_fid and parent_fid != state.main_frame_id:
+                                    p_orig = self._send_page_command(
+                                        session_id,
+                                        "Page.getFrameOrigin",
+                                        {"frameId": parent_fid},
+                                        timeout=timeout,
+                                    )
+                                    p_ox = float(p_orig.get("x") or 0.0)
+                                    p_oy = float(p_orig.get("y") or 0.0)
+                                    p_ex = p_orig.get("ex") or {}
+                                    p_ey = p_orig.get("ey") or {}
+                                    p_ex_x = float(p_ex.get("x", 1.0))
+                                    p_ex_y = float(p_ex.get("y", 0.0))
+                                    p_ey_x = float(p_ey.get("x", 0.0))
+                                    p_ey_y = float(p_ey.get("y", 1.0))
+
+                            util_ctx = state.utility_contexts.get(fid)
+                            cw, ch = 0.0, 0.0
+                            if util_ctx:
+                                u_sid, u_int = self._parse_util_ctx(state, util_ctx)
+                                d_res = self._raw.send(
+                                    "Runtime.evaluate",
+                                    {
+                                        "expression": "({w: window.innerWidth, h: window.innerHeight})",
+                                        "contextId": u_int,
+                                        "returnByValue": True,
+                                    },
+                                    session=u_sid,
+                                    timeout=timeout,
+                                )
+                                d_val = ((d_res.get("result") or {}).get("value")) or {}
+                                cw = float(d_val.get("w") or 0.0)
+                                ch = float(d_val.get("h") or 0.0)
+                            if cw <= 0:
+                                cw = max(math.hypot(x2 - x1, y2 - y1), 1.0)
+                            if ch <= 0:
+                                ch = max(math.hypot(x4 - x1, y4 - y1), 1.0)
+                            c_ex_x, c_ex_y = (x2 - x1) / cw, (y2 - y1) / cw
+                            c_ey_x, c_ey_y = (x4 - x1) / ch, (y4 - y1) / ch
+                            return {
+                                "x": p_ox + x1 * p_ex_x + y1 * p_ey_x,
+                                "y": p_oy + x1 * p_ex_y + y1 * p_ey_y,
+                                "ex": {
+                                    "x": c_ex_x * p_ex_x + c_ex_y * p_ey_x,
+                                    "y": c_ex_x * p_ex_y + c_ex_y * p_ey_y,
+                                },
+                                "ey": {
+                                    "x": c_ey_x * p_ex_x + c_ey_y * p_ey_x,
+                                    "y": c_ey_x * p_ex_y + c_ey_y * p_ey_y,
+                                },
+                            }
+                except (juggler_conn.TargetClosedError, juggler_conn.ProtocolError):
+                    pass
+                util_ctx = state.utility_contexts.get(fid)
+                if util_ctx:
+                    u_sid, u_int = self._parse_util_ctx(state, util_ctx)
+                    fallback_expr = (
+                        "(() => {"
+                        "  let x = 0, y = 0, w = window;"
+                        "  while (w.frameElement) {"
+                        "    const fe = w.frameElement;"
+                        "    const r = fe.getBoundingClientRect();"
+                        "    const s = w.parent.getComputedStyle(fe);"
+                        "    x += r.left + fe.clientLeft + (parseFloat(s.paddingLeft) || 0);"
+                        "    y += r.top + fe.clientTop + (parseFloat(s.paddingTop) || 0);"
+                        "    w = w.parent;"
+                        "  }"
+                        "  return {x, y};"
+                        "})()"
+                    )
+                    f_res = self._raw.send(
+                        "Runtime.evaluate",
+                        {
+                            "expression": fallback_expr,
+                            "contextId": u_int,
+                            "returnByValue": True,
+                        },
+                        session=u_sid,
+                        timeout=timeout,
+                    )
+                    f_val = ((f_res.get("result") or {}).get("value")) or {}
+                    return {
+                        "x": float(f_val.get("x") or 0.0),
+                        "y": float(f_val.get("y") or 0.0),
+                        "ex": {"x": 1.0, "y": 0.0},
+                        "ey": {"x": 0.0, "y": 1.0},
+                    }
                 return {
-                    "x": float(f_val.get("x") or 0.0),
-                    "y": float(f_val.get("y") or 0.0),
+                    "x": 0.0,
+                    "y": 0.0,
                     "ex": {"x": 1.0, "y": 0.0},
                     "ey": {"x": 0.0, "y": 1.0},
                 }
-            return {
-                "x": 0.0,
-                "y": 0.0,
-                "ex": {"x": 1.0, "y": 0.0},
-                "ey": {"x": 0.0, "y": 1.0},
-            }
 
         if method == "Runtime.evaluate":
             ctx_id = str(p["executionContextId"])
@@ -4841,42 +5032,43 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
         if method == "Page.getContentQuads":
             oid = p["objectId"]
             obj_sid = self._session_for_object(state, oid)
-            try:
-                res = self._raw.send(
-                    "DOM.getContentQuads",
-                    {"objectId": oid},
-                    session=obj_sid,
-                    timeout=timeout,
-                )
-            except juggler_conn.ProtocolError:
-                return {"quads": []}
-            ox, oy = 0.0, 0.0
-            ex_x, ex_y = 1.0, 0.0
-            ey_x, ey_y = 0.0, 1.0
-            if obj_sid != session_id:
-                root_fid = state.session_root_frame.get(obj_sid) or next(
-                    (
-                        pfid
-                        for pfid, psid in state.frame_sessions.items()
-                        if psid == obj_sid
-                    ),
-                    None,
-                )
-                if root_fid and root_fid != state.main_frame_id:
-                    orig = self._send_page_command(
-                        session_id,
-                        "Page.getFrameOrigin",
-                        {"frameId": root_fid},
+            with self._vp_reader(state):
+                try:
+                    res = self._raw.send(
+                        "DOM.getContentQuads",
+                        {"objectId": oid},
+                        session=obj_sid,
                         timeout=timeout,
                     )
-                    ox = float(orig.get("x") or 0.0)
-                    oy = float(orig.get("y") or 0.0)
-                    ex = orig.get("ex") or {}
-                    ey = orig.get("ey") or {}
-                    ex_x = float(ex.get("x", 1.0))
-                    ex_y = float(ex.get("y", 0.0))
-                    ey_x = float(ey.get("x", 0.0))
-                    ey_y = float(ey.get("y", 1.0))
+                except juggler_conn.ProtocolError:
+                    return {"quads": []}
+                ox, oy = 0.0, 0.0
+                ex_x, ex_y = 1.0, 0.0
+                ey_x, ey_y = 0.0, 1.0
+                if obj_sid != session_id:
+                    root_fid = state.session_root_frame.get(obj_sid) or next(
+                        (
+                            pfid
+                            for pfid, psid in state.frame_sessions.items()
+                            if psid == obj_sid
+                        ),
+                        None,
+                    )
+                    if root_fid and root_fid != state.main_frame_id:
+                        orig = self._send_page_command(
+                            session_id,
+                            "Page.getFrameOrigin",
+                            {"frameId": root_fid},
+                            timeout=timeout,
+                        )
+                        ox = float(orig.get("x") or 0.0)
+                        oy = float(orig.get("y") or 0.0)
+                        ex = orig.get("ex") or {}
+                        ey = orig.get("ey") or {}
+                        ex_x = float(ex.get("x", 1.0))
+                        ex_y = float(ex.get("y", 0.0))
+                        ey_x = float(ey.get("x", 0.0))
+                        ey_y = float(ey.get("y", 1.0))
 
             def _map_pt(px: float, py: float) -> Dict[str, float]:
                 return {
@@ -4953,6 +5145,16 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
             self._record_result_object(state, target_sid, robj)
             return {"remoteObject": robj}
 
+        if method in ("Page.dispatchMouseEvent", "Page.dispatchWheelEvent"):
+            with self._vp_reader(state):
+                direct = self._build_cdp_input_command(session_id, method, p)
+                assert direct is not None
+                cdp_method, cdp_params, transform = direct
+                raw_res = self._raw.send(
+                    cdp_method, cdp_params, session=session_id, timeout=timeout
+                )
+                return transform(raw_res) if transform is not None else {}
+
         direct = self._build_cdp_input_command(session_id, method, p)
         if direct is not None:
             cdp_method, cdp_params, transform = direct
@@ -4964,16 +5166,17 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
         if method == "Page.dispatchTapEvent":
             x, y = float(p["x"]), float(p["y"])
             mods = _cdp_modifiers(p.get("modifiers") or 0)
-            for t_type, pts in (
-                ("touchStart", [{"x": x, "y": y}]),
-                ("touchEnd", []),
-            ):
-                self._raw.send(
-                    "Input.dispatchTouchEvent",
-                    {"type": t_type, "touchPoints": pts, "modifiers": mods},
-                    session=session_id,
-                    timeout=timeout,
-                )
+            with self._vp_reader(state):
+                for t_type, pts in (
+                    ("touchStart", [{"x": x, "y": y}]),
+                    ("touchEnd", []),
+                ):
+                    self._raw.send(
+                        "Input.dispatchTouchEvent",
+                        {"type": t_type, "touchPoints": pts, "modifiers": mods},
+                        session=session_id,
+                        timeout=timeout,
+                    )
             return {}
 
         if method == "Page.selectOptions":

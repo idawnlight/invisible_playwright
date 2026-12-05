@@ -4,6 +4,15 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.61.2] - 2026-12-05
+
+### Fixed
+- **Chromium `Page.screenshot` concurrent click miss & synthetic `window.resize` leak (`_cdp/bridge.py`)**:
+  - Stopped unconditionally passing `captureBeyondViewport: True` to `Page.captureScreenshot`. In Chromium, `captureBeyondViewport: True` transiently collapses the renderer viewport to `1×1` and fires synthetic `window.resize` events on every call; when a background `page.screenshot()` overlapped a same-origin iframe click, `mousePressed` hit main-frame `<html>` (`[main frame: mousedown on html]`) while `mouseReleased` landed on the child target 60–120 ms later (`ActionMissed`).
+  - `_clip_needs_beyond_viewport()` now checks the clip against the live main-frame viewport (`window.scrollX`/`scrollY`/`innerWidth`/`innerHeight`, falling back to `Page.getLayoutMetrics`) and sends `captureBeyondViewport: False` whenever the clip fits inside the current viewport (covering viewport screenshots and in-viewport clip captures with zero `1×1` collapse, zero `window.resize` events, and pixel-identical cropping).
+  - Added a deadlock-free per-page viewport-mutation gate (`_vp_reader` / `_vp_mutator`, with `on_done` settlement cleanup on `_RawCDPPipe.send_async`) so even genuine beyond-viewport screenshots (`full_page=True` / off-viewport `clip`) and `Page.setViewportSize` never overlap concurrent `Page.dispatchMouseEvent`, `Page.dispatchWheelEvent`, `Page.dispatchTapEvent`, `Page.getContentQuads`, `Page.getFrameOrigin`, or `Page.scrollIntoViewIfNeeded`.
+  - Preserved context `isMobile` flag in `Page.setViewportSize`.
+
 ## [0.61.1] - 2026-12-04
 
 ### Fixed

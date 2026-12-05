@@ -2897,3 +2897,137 @@ document.getElementById('btn_pd').addEventListener('pointerdown', (e) => e.preve
             assert "[main frame: mousedown on div#overlay]" in ov_msg
             assert "[main frame: mouseup on div#overlay]" in ov_msg
             await page.close()
+
+
+def test_chromium_concurrent_screenshots_never_steal_subframe_clicks_or_fire_resize() -> None:
+    """Regression for Chromium Page.captureScreenshot(captureBeyondViewport=True)
+    transiently collapsing the viewport to 1x1, which fired synthetic window.resize
+    events and caused concurrent same-origin iframe clicks to land mousedown on
+    main-frame <html> while mouseup still landed on the child target.
+    """
+    import struct
+
+    def _png_dim(png: bytes) -> tuple[int, int]:
+        assert png[:8] == b"\x89PNG\r\n\x1a\n"
+        return struct.unpack(">II", png[16:24])
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args: Any) -> None:
+            pass
+
+        def do_GET(self) -> None:
+            path = urlsplit(self.path).path
+            if path == "/child":
+                html = (
+                    "<!doctype html><html><body style='margin:0;'>"
+                    "<button id='btn' style='width:280px;height:280px;margin:20px;'>GO</button>"
+                    "<script>window.__clicks=0;"
+                    "document.getElementById('btn').addEventListener('click',()=>{window.__clicks++;});"
+                    "</script></body></html>"
+                )
+            else:
+                html = (
+                    "<!doctype html><html><body style='margin:8px;min-height:1600px;'>"
+                    "<div style='height:40px;'>top</div>"
+                    "<iframe id='f' src='/child' "
+                    "style='width:360px;height:360px;border:0;margin-left:100px;'></iframe>"
+                    "<script>window.__resizes=0;"
+                    "window.addEventListener('resize',()=>{window.__resizes++;});"
+                    "</script></body></html>"
+                )
+            data = html.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    async def _run() -> None:
+        with ExitStack() as stack:
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            stack.callback(srv.server_close)
+            stack.callback(srv.shutdown)
+            url = f"http://127.0.0.1:{srv.server_port}/"
+
+            async with InvisiblePlaywright(
+                backend="chromium",
+                seed=1920608040,
+                headless=True,
+                locale="en-US",
+                timezone="UTC",
+            ) as browser:
+                page = await browser.new_page()
+                await page.goto(url, wait_until="load")
+                child = next(f for f in page.frames if "/child" in f.url)
+                await child.wait_for_selector("#btn", state="visible")
+
+                # 1. Concurrent viewport screenshots + same-origin iframe clicks:
+                #    zero ActionMissed and zero synthetic window.resize events.
+                stop_vp = asyncio.Event()
+                vp_shots = 0
+
+                async def _vp_sampler() -> None:
+                    nonlocal vp_shots
+                    while not stop_vp.is_set():
+                        png = await page.screenshot(
+                            type="png", scale="css", caret="initial", animations="allow"
+                        )
+                        assert len(png) > 100
+                        vp_shots += 1
+
+                sampler_task = asyncio.create_task(_vp_sampler())
+                try:
+                    for _ in range(20):
+                        await child.locator("#btn").click()
+                finally:
+                    stop_vp.set()
+                    await sampler_task
+
+                assert vp_shots >= 1
+                assert await child.evaluate("window.__clicks") == 20
+                assert await page.evaluate("window.__resizes") == 0
+
+                # 2. Scrolled in-viewport sub-clip screenshot also fires zero resize
+                #    and produces the exact clipped PNG size.
+                await page.evaluate("() => { window.scrollTo(0, 120); return window.scrollY; }")
+                clip_png = await page.screenshot(
+                    type="png",
+                    scale="css",
+                    caret="initial",
+                    animations="allow",
+                    clip={"x": 100, "y": 140, "width": 200, "height": 180},
+                )
+                assert _png_dim(clip_png) == (200, 180)
+                assert await page.evaluate("window.__resizes") == 0
+
+                # 3. Concurrent full_page=True (genuine captureBeyondViewport=True)
+                #    still never causes ActionMissed thanks to per-page viewport gate.
+                await page.evaluate("() => { window.scrollTo(0, 0); return window.scrollY; }")
+                stop_fp = asyncio.Event()
+                fp_heights: List[int] = []
+
+                async def _fp_sampler() -> None:
+                    while not stop_fp.is_set():
+                        png = await page.screenshot(
+                            type="png",
+                            scale="css",
+                            caret="initial",
+                            animations="allow",
+                            full_page=True,
+                        )
+                        fp_heights.append(_png_dim(png)[1])
+
+                fp_task = asyncio.create_task(_fp_sampler())
+                try:
+                    for _ in range(15):
+                        await child.locator("#btn").click()
+                finally:
+                    stop_fp.set()
+                    await fp_task
+
+                assert fp_heights and all(h >= 1600 for h in fp_heights)
+                assert await child.evaluate("window.__clicks") == 35
+                await page.close()
+
+    asyncio.run(_run())
