@@ -4,6 +4,22 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.62.0] - 2026-12-07
+
+### Added
+- **Firefox engine `firefox-161.0.1-r2` (paired with `invisible_core 161.86.0`)**:
+  - Absorbed the open-source `oss-invisible` `firefox-72` patch series onto Firefox 161.0.1 (`FIREFOX_161_0_1_RELEASE`, preserving our open-source `gfx/idwr` baseline and Firefox 161 adaptations including `Factory::ValidateUnscaledFontDescriptor` for WebRender `TOpAddFontDescriptor` under empty Fontconfig):
+    - Linux empty Fontconfig configuration (`StealthFcEmptyConfig`) + bundled memory faces (`FT_New_Memory_Face`) so host fonts and fontconfig rules never enter the browser.
+    - `CompressionStream('gzip')` Windows OS header byte (`0x0A` in `third_party/rust/zlib-rs` & `modules/zlib`).
+    - Real-window declared screen & frame geometry (`StealthDeclaredScreen`, `StealthDeclaredFrame`, `zoom.stealth.screen.device_width`/`device_height`, `zoom.stealth.display.core_owned`), popup sizing without pinning to declared default viewport, and `no_viewport=True` context support.
+    - Early-birth `navigator.hardwareConcurrency`, 4-mask WebGL stencil initialization, zero host env reads in WebGPU (`stealth_webgpu_env`), host pointer isolation (`StealthHostPointerGtk.h`), `ErrorObject.cpp` 3-site principal stack frames, Juggler `<select>`/context-menu rollup gating (`StealthJugglerRollup.h`, `StealthMenuConsume.h`), and getter-safe `Runtime.js` object classification.
+  - Absorbed `invisible_core v72.86.0` updates: host-environment isolation (`_engine_env.away_from_the_host()` clearing `DBUS_*`/`FONTCONFIG_*`/`FC_*`/`XDG_CONFIG_*`, pinning `GTK_THEME=Adwaita`), Windows look-and-feel prefs (`_WIN_LOOK_AND_FEEL`), per-browser `UdpExitCache`, hidden-desktop DACL hardening & `INVPW_TRUE_HEADLESS` retirement, and `pref_classification.py`.
+- **Wrapper runtime improvements (absorbed from `oss-invisible/playwright v0.62.0`)**:
+  - Offloaded long proxied `newContext`/`newPage` UDP exit measurements off the Juggler dispatcher worker pool via `Deferred` (`answers_later`) so concurrent pages stay responsive.
+  - Preserved humanized click landing offset on slow pointers (`_still_lands` in `_juggler/pointer.py`) instead of snapping back to element centre.
+  - Added per-browser `UdpExitCache`, `declared_viewport` + `no_viewport=True` handling, and explicit refusal of retired `INVPW_TRUE_HEADLESS`.
+  - Preserved full Chromium 158 CDP backend (`backend="chromium"`), `egress_drift` 4-tier geo-tolerant proxy policy, and `v0.61.2` `captureBeyondViewport` / viewport-mutation gate fixes.
+
 ## [0.61.2] - 2026-12-05
 
 ### Fixed

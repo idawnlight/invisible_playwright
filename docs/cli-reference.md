@@ -24,7 +24,7 @@ absolute path as the final line on stdout.
 
 - By default (`INVPW_BACKEND` unset or `firefox`), `fetch` verifies every cached
   Firefox tree against the seal shipped in `invisible-core`, reports any stale
-  tree on stderr, and downloads `firefox-161.0.1-r1` if needed:
+  tree on stderr, and downloads `firefox-161.0.1-r2` if needed:
 
 ```bash
 FIREFOX_BIN="$(invisible-playwright fetch)"
@@ -44,10 +44,10 @@ check with zero network traffic.
 ## `version`
 
 ```text
-invisible_playwright 0.61.2
-invisible_core       161.85.1   (declared: ==161.85.1)
-engine               firefox-161.0.1-r1  Firefox 161.0.1  build 20261204060000
-seal                 ef40bbf3f7e7  [.../invisible_core/seal.json]
+invisible_playwright 0.62.0
+invisible_core       161.86.0   (declared: ==161.86.0)
+engine               firefox-161.0.1-r2  Firefox 161.0.1  build 20261207060000
+seal                 17ad104aca8e  [.../invisible_core/seal.json]
 chromium_engine      chromium-158.0.8127.107-r1  Chromium 158.0.8127.107
 engines              /home/you/.cache/invisible-playwright
 chromium_engines     /home/you/.cache/invisible-chromium

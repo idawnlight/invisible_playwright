@@ -70,9 +70,9 @@ from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import parse_qs, urlsplit
 
 from . import memprobe, wire
-from .dispatcher import ProtocolException
+from .dispatcher import Deferred, ProtocolException
 from .server import (BrowserDispatcher, BrowserTypeDispatcher, JugglerServer,
-                     LocalUtilsDispatcher, RefusingDispatcher)
+                     LocalUtilsDispatcher, RefusingDispatcher, context_defaults_for)
 from .transport import _error_payload
 
 #: The client whose call a worker thread is answering.
@@ -466,7 +466,16 @@ class RemoteEndpoint:
         except Exception as failure:  # noqa: BLE001
             self._reply_error(client, msg_id, failure)
         else:
-            self._reply(client, msg_id, result)
+            if isinstance(result, Deferred):
+                # The answer comes later (see `Deferred`): this worker is free at once, the thread that works it out posts the reply.
+                def done(value: Any, failure: Optional[BaseException]) -> None:
+                    if failure is not None:
+                        self._reply_error(client, msg_id, failure)
+                    else:
+                        self._reply(client, msg_id, value)
+                result.begin(done)
+            else:
+                self._reply(client, msg_id, result)
 
     def _dispatch(self, client: RemoteClient, message: Dict) -> Any:
         guid = message.get("guid")
@@ -491,9 +500,7 @@ class RemoteEndpoint:
         if method == "newPage" and "pageNumber" not in params:
             params["pageNumber"] = next(self._pages)
         if message.get("guid") == self.browser.guid:
-            for key, value in self.context_defaults.items():
-                if key in ("viewport", "screen") and params.get("noDefaultViewport"):
-                    continue
+            for key, value in context_defaults_for(self.context_defaults, params.get("noDefaultViewport")).items():
                 if key == "noDefaultViewport" and "viewport" in params and not self.context_options_override:
                     continue
                 if self.context_options_override or key not in params:
@@ -766,10 +773,16 @@ def _launch_params(session: Any, *, virtual_display: bool, headless: bool,
         executable = resolve_chromium_executable(session._binary_path)
     else:
         executable = resolve_executable(session._binary_path)
-    pw_headless = bool(headless)
-    if (is_chromium and headless and sys.platform != "win32") or (
-        not headless and virtual_display
-    ):
+    # The engine is never told `-headless`: the browser always has a real window. `headless=True` puts that window on the hidden
+    # display, by the one decision every entry point shares (`_resolve_headless`); `headless=False` keeps the window where the caller
+    # is, or on a private display when `virtual_display` asks for one.
+    pw_headless = False
+    if headless:
+        session._resolve_headless()
+        if session._virtual_display is None:
+            notes.append("headless: no hidden display to make on this platform "
+                         "(the browser runs on the caller's desktop)")
+    elif virtual_display:
         if sys.platform == "win32":
             notes.append("virtual_display ignored: Windows has no virtual "
                          "display in this server (the browser runs on the "
@@ -847,7 +860,8 @@ def launch_server(host: str = DEFAULT_HOST, port: int = 0, *,
                         launch; the egress (exit IP -> timezone, locale
                         "auto"; the GeoIP database offline from
                         STEALTHFOX_GEOIP_MMDB) is measured here through it.
-    headless            True = true headless; False = headed.
+    headless            True = a real window on a hidden display (the browser is never
+                        started with -headless); False = the window is shown.
     virtual_display     with headless=False: a private virtual display (Xvfb
                         with its own launch env). Windows: ignored, with the
                         reason in `server.notes`.
@@ -869,7 +883,11 @@ def launch_server(host: str = DEFAULT_HOST, port: int = 0, *,
     and the launch FAILS if the version it reports is not the seal's.
     """
     from invisible_playwright import InvisiblePlaywright
+    from invisible_playwright import _session
     from invisible_playwright._engine import assert_wire_version
+
+    # A retired variable is refused before anything starts (the network, a display, a process).
+    _session.refuse_retired_true_headless()
 
     if humanize and motion_budget_s:
         humanize = float(motion_budget_s)
