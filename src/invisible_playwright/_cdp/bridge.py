@@ -2254,7 +2254,7 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
         try:
             self._raw.post("Network.enable", session=child_sid)
             ctx = self._get_ctx(state.context_id)
-            if ctx.cache_disabled or state.intercepting or ctx.intercepting:
+            if ctx.cache_disabled:
                 self._raw.post(
                     "Network.setCacheDisabled",
                     {"cacheDisabled": True},

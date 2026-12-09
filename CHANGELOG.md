@@ -4,6 +4,22 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.63.0] - 2026-12-09
+
+### Changed
+- **Upgraded Firefox engine to Mozilla Firefox 162.0 (`firefox-162.0-r1`, paired with `invisible_core 162.87.0`)**:
+  - Ported the entire stealth, WebRTC UDP proxy, empty Fontconfig + `Factory::ValidateUnscaledFontDescriptor`, and Juggler patch series onto `FIREFOX_162_0_RELEASE` (`e1faf9f52600559fe0ac1366c4f05c58cf746cd7`), with updated official/unofficial branding archives and full C++ GTest verification.
+  - Added clean-room Juggler `NetworkObserver.js` fix propagating non-current channel listener refusals on `onStartRequest` / `onDataAvailable` so add-on redirects to bundled `moz-extension://` resources cancel cleanly instead of triggering `MOZ_CRASH` in `nsBaseParentChannel::OnDataAvailable`.
+  - Absorbed pre-PolyForm MIT grapheme cluster input fix (`Keyboard.type` inserting non-key characters as whole UAX #29 grapheme clusters in `invisible_core.juggler._graphemes`).
+- **Upgraded Chromium engine to Linux Stable `159.0.8154.58` (`chromium-159.0.8154.58-r1`)**:
+  - Updated `_cdp/seal.json` from `chromium-158.0.8127.107-r1` to `chromium-159.0.8154.58-r1` (`dddaafb376caed960222ec039fe068737c3bb2db`) with all desktop hardware, WebGL, CDP stealth, and V8 `Isolate::DefaultLocale` thread-safety patches verified.
+
+### Fixed
+- **Clean-room routed-context cache preservation (`_juggler/server.py`, `_cdp/bridge.py`)**:
+  - Stopped disabling the browser HTTP cache (`Browser.setCacheDisabled` / `Network.setCacheDisabled`) when `context.route()` is active, eliminating the detectable `Pragma: no-cache` and `Cache-Control: no-cache` headers injected into routed page requests on both Firefox and Chromium.
+- **Full MIT `v0.62.0` test suite synchronization**:
+  - Synchronized all remaining E2E and unit test expectations (`test_e2e.py`, `test_mouse_events_keep_their_values_e2e.py`, `test_the_parent_reads_the_bundle_from_fontconfig_s_cache_linux_e2e.py`, `test_closing_one_of_four_browsers_does_not_hold_the_loop_e2e.py`, `test_async_api.py`, `test_first_launch_from_a_new_path.py`, and `page_bytes_*.json`) and added dual-backend `test_routed_context_preserves_cache_e2e.py`.
+
 ## [0.62.0] - 2026-12-07
 
 ### Added

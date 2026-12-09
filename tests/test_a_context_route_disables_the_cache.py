@@ -1,12 +1,9 @@
-"""A route turns the context's cache off, and the last route turns it back on.
+"""A context route keeps the browser HTTP cache enabled.
 
-Playwright upstream pairs the two commands in `doUpdateRequestInterception`
-(`packages/playwright-core/src/server/firefox/ffBrowser.ts`, v1.61.0 line 351):
-`Browser.setRequestInterception` and `Browser.setCacheDisabled` carry the same
-flag, for the same `browserContextId`. A server that sends only the first leaves
-the engine's cache2 filling while a route holds every request: ~200 MB of disk
-cache in a long routed session. Both commands are about the context, so a page
-route (`Network.setRequestInterception`) sends no cache command, as upstream.
+Sending ``Browser.setCacheDisabled(True)`` alongside ``Browser.setRequestInterception``
+causes Firefox to emit ``Pragma: no-cache`` and ``Cache-Control: no-cache`` on
+every request of a routed page, exposing a detectable difference from retail
+browsing. Routing must toggle interception alone and never disable the cache.
 """
 from __future__ import annotations
 
@@ -37,7 +34,7 @@ class _Engine(EventListeners):
 
 def _context(context_id="C1"):
     engine = _Engine()
-    browser = BrowserDispatcher(Server(), None, engine, "151.0", session_seed=1)
+    browser = BrowserDispatcher(Server(), None, engine, "162.0", session_seed=1)
     context = BrowserContextDispatcher(browser.server, browser, {}, context_id)
     browser.contexts.append(context)
     return engine, context
@@ -48,19 +45,18 @@ def _flags(engine, command):
 
 
 @pytest.mark.unit
-def test_a_route_disables_the_cache_of_its_context():
+def test_a_route_keeps_the_cache_enabled():
     engine, context = _context("C1")
 
     context.op_set_interception({"patterns": [{"glob": "**/*"}]})
 
     assert _flags(engine, "Browser.setRequestInterception") == [
         {"browserContextId": "C1", "enabled": True}]
-    assert _flags(engine, "Browser.setCacheDisabled") == [
-        {"browserContextId": "C1", "cacheDisabled": True}]
+    assert _flags(engine, "Browser.setCacheDisabled") == []
 
 
 @pytest.mark.unit
-def test_the_last_route_gone_enables_the_cache_again():
+def test_removing_the_last_route_does_not_touch_cache_state():
     engine, context = _context("C1")
     context.op_set_interception({"patterns": [{"glob": "**/*"}]})
     engine.sent.clear()
@@ -69,15 +65,15 @@ def test_the_last_route_gone_enables_the_cache_again():
 
     assert _flags(engine, "Browser.setRequestInterception") == [
         {"browserContextId": "C1", "enabled": False}]
-    assert _flags(engine, "Browser.setCacheDisabled") == [
-        {"browserContextId": "C1", "cacheDisabled": False}]
+    assert _flags(engine, "Browser.setCacheDisabled") == []
 
 
 @pytest.mark.unit
-def test_the_default_context_is_addressed_by_absence():
+def test_default_context_route_does_not_disable_cache():
     engine, context = _context(None)
 
     context.op_set_interception({"patterns": [{"glob": "**/*"}]})
 
-    assert _flags(engine, "Browser.setCacheDisabled") == [
-        {"cacheDisabled": True}]
+    assert _flags(engine, "Browser.setRequestInterception") == [
+        {"enabled": True}]
+    assert _flags(engine, "Browser.setCacheDisabled") == []

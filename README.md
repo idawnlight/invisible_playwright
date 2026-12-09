@@ -1,19 +1,19 @@
-# InvisiblePlaywright on Firefox 161.0.1 and Chromium 158.0.8127.107
+# InvisiblePlaywright on Firefox 162.0 and Chromium 159.0.8154.58
 
 `invisible_playwright` is the unified Python Playwright entrypoint for two
 native stealth browser engines:
 
-- **`backend="firefox"` (default)**: Firefox 161.0.1
-  ([`firefox-161.0.1-r2`](https://github.com/idawnlight/firefox_antidetect_patch/releases/tag/firefox-161.0.1-r2)),
+- **`backend="firefox"` (default)**: Firefox 162.0
+  ([`firefox-162.0-r1`](https://github.com/idawnlight/firefox_antidetect_patch/releases/tag/firefox-162.0-r1)),
   declaring a coherent Windows 10/11 desktop persona on Linux through native
   Gecko declarations, 119 bundled Windows fonts, and isolated Juggler worlds.
-- **`backend="chromium"`**: Chromium 158.0.8127.107
-  (`chromium-158.0.8127.107-r1`), presenting a genuine Linux Desktop Chromium
+- **`backend="chromium"`**: Chromium 159.0.8154.58
+  ([`chromium-159.0.8154.58-r1`](https://github.com/idawnlight/chromium_antidetect_patch/releases/tag/chromium-159.0.8154.58-r1)), presenting a genuine Linux Desktop Chromium
   session that normalizes server CPU/RAM/V8-heap tiers and GPU-less Mesa
   `llvmpipe` WebGL1/2 parameters while driving `--remote-debugging-pipe` with
   `navigator.webdriver === false` and zero `Runtime.enable` leaks.
 
-This release pairs `invisible_core 161.86.0` with `invisible_playwright 0.62.0`
+This release pairs `invisible_core 162.87.0` with `invisible_playwright 0.63.0`
 and bundles the Playwright Python 1.61 client (both `sync_api` and `async_api`).
 
 ## Install
@@ -30,8 +30,8 @@ python3 -m venv .venv
 . .venv/bin/activate
 python -m pip install --upgrade pip
 python -m pip install \
-  "invisible-core @ git+https://github.com/idawnlight/invisible_core.git@v161.86.0" \
-  "invisible-playwright @ git+https://github.com/idawnlight/invisible_playwright.git@v0.62.0"
+  "invisible-core @ git+https://github.com/idawnlight/invisible_core.git@v162.87.0" \
+  "invisible-playwright @ git+https://github.com/idawnlight/invisible_playwright.git@v0.63.0"
 ```
 
 See [the installation guide](docs/installation.md) for Ubuntu/Linux system
@@ -48,13 +48,13 @@ Bezier-curve humanized input:
 ```python
 from invisible_playwright import InvisiblePlaywright
 
-# Windows desktop persona on patched Firefox 161.0.1 (default)
+# Windows desktop persona on patched Firefox 162.0 (default)
 with InvisiblePlaywright(seed=42, headless=True, backend="firefox") as browser:
     page = browser.new_page()
     page.goto("https://example.com/")
     print("Firefox:", browser.version, page.title())
 
-# Linux desktop persona on patched Chromium 158.0.8127.107
+# Linux desktop persona on patched Chromium 159.0.8154.58
 with InvisiblePlaywright(seed=42, headless=True, backend="chromium") as browser:
     page = browser.new_page()
     page.goto("https://example.com/")
@@ -142,19 +142,26 @@ passed via `binary_path`.
 | --- | --- |
 | [invisible_playwright](https://github.com/idawnlight/invisible_playwright) | **User entrypoint**: Playwright sync/async API, bundled client, and dual-engine Juggler/CDP server |
 | [invisible_core](https://github.com/idawnlight/invisible_core) | Profile generation, GeoIP/timezone resolution, humanized motion/typing, Juggler client, and release verification |
-| [Firefox engine](https://github.com/idawnlight/firefox_antidetect_patch) | Native Gecko 161.0.1 declarations, bundled Windows fonts, Juggler worlds, and `firefox-161.0.1-r2` builds |
-| [Chromium patches](https://github.com/idawnlight/chromium_antidetect_patch) | Native Chromium 158 hardware/WebGL normalization, CDP/V8 stealth patches, and `chromium-158.0.8127.107-r1` builds |
+| [Firefox engine](https://github.com/idawnlight/firefox_antidetect_patch) | Native Gecko 162.0 declarations, bundled Windows fonts, Juggler worlds, and `firefox-162.0-r1` builds |
+| [Chromium patches](https://github.com/idawnlight/chromium_antidetect_patch) | Native Chromium 159 hardware/WebGL normalization, CDP/V8 stealth patches, and `chromium-159.0.8154.58-r1` builds |
 
-The native repositories maintain Firefox 161 on `release/161` and Chromium 158
-on `release/158`; `invisible_core` and `invisible_playwright` use `main`.
+The native repositories maintain Firefox 162 on `release/162` and Chromium 159
+on `release/159`; `invisible_core` and `invisible_playwright` use `main`.
 
 ## Tests
 
 Default unit and contract suites run via `pytest`. Real-browser dual-backend
 parity tests live in `tests/test_dual_backend_parity_e2e.py` (`pytest -m e2e`).
 
-## Licenses
+## Licenses and independent maintenance
 
-The wrapper's original code is MIT. Its bundled Playwright client is Apache-2.0.
-Firefox and Chromium native changes use the licenses recorded in their engine
-trees.
+The wrapper's original code is **MIT**. Its bundled Playwright client is
+**Apache-2.0**. Firefox and Chromium native changes use the MPL-2.0 and
+BSD-3-Clause licenses recorded in their engine trees.
+
+`invisible_playwright` and `invisible_core` were forked from the MIT-licensed
+upstream releases through `v0.62.0` / `v72.86.0` (prior to the upstream
+PolyForm Noncommercial relicensing on 2026-12-08). All subsequent changes—
+including Firefox 162+, the Chromium 159 CDP backend, and ongoing fixes—are
+independently maintained via clean-room engineering under **MIT AND Apache-2.0**,
+with no code under non-commercial or source-available licenses incorporated.

@@ -131,9 +131,11 @@ def test_sync_dual_backend_stealth_navigation_and_isolation(
     ) as browser:
         assert browser.browser_type.name == backend
         if backend == "firefox":
-            assert browser.version == "161.0.1"
+            from invisible_core.seal import active_seal
+            assert browser.version == active_seal().upstream_version
         else:
-            assert browser.version == "158.0.8127.107"
+            from invisible_playwright._cdp.engine import load_chromium_seal
+            assert browser.version == load_chromium_seal()["version"]
 
         page = browser.new_page()
         page.goto(f"{parity_server}/")
@@ -315,12 +317,17 @@ def test_simultaneous_firefox_and_chromium_in_single_process(
                 "({ua: navigator.userAgent, platform: navigator.platform, wd: navigator.webdriver, traps: window.__traps})"
             )
 
-            assert "Firefox/161.0" in fx_sig["ua"]
+            from invisible_core.seal import active_seal
+            from invisible_playwright._cdp.engine import load_chromium_seal
+            fx_major = active_seal().upstream_version.split(".")[0]
+            cr_major = load_chromium_seal()["version"].split(".")[0]
+
+            assert f"Firefox/{fx_major}.0" in fx_sig["ua"]
             assert fx_sig["platform"] == "Win32"
             assert fx_sig["wd"] is False
             assert fx_sig["traps"] == {"qsHits": 0, "stackHits": 0}
 
-            assert "Chrome/158." in cr_sig["ua"]
+            assert f"Chrome/{cr_major}." in cr_sig["ua"]
             assert cr_sig["platform"] == "Linux x86_64"
             assert cr_sig["wd"] is False
             assert cr_sig["traps"] == {"qsHits": 0, "stackHits": 0}

@@ -111,7 +111,7 @@
    "s": "[1920,1080,1920,1032,24,24]"
   },
   "env.ua": {
-   "s": "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:161.0) Gecko/20100101 Firefox/161.0"
+   "s": "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:162.0) Gecko/20100101 Firefox/162.0"
   },
   "gl1.anisotropy": {
    "s": "16"
@@ -405,5 +405,5 @@
    "w": 96
   }
  },
- "source": "GitHub Actions run 43661728392 (workflow page-bytes-reference-hunt, runner image ubuntu24 20261111.370.1), wrapper commit 455d5619e5, invisible-core 64.71.0, engine firefox-64_159.0_20261114003728, seed 42, locale en-US, timezone Europe/Rome, headless=True; 2 launches, every key below is equal in all of them. `pngs`: the PNG keys, compared on their length and decoded pixels because every PNG carries a per-launch chunk."
+ "source": "Measured locally on firefox-162.0-r1 (Firefox 162.0, Linux x86_64, seed=42, en-US, Europe/Rome)"
 }
