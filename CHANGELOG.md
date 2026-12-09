@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.63.1] - 2026-12-09
+
+### Fixed
+- **Chromium CDP Client Hints, Web Worker emulation parity, and subframe navigation abort isolation (`_cdp/bridge.py`)**:
+  - Preserved complete `userAgentMetadata` (`brands`, `fullVersionList`, `platform`, `architecture`, `bitness`, `formFactors`) on `Emulation.setUserAgentOverride` so `navigator.userAgentData.brands` is never blanked when setting `acceptLanguage` or a custom user agent.
+  - Applied `Emulation.setTimezoneOverride`, `Emulation.setLocaleOverride`, and `Emulation.setUserAgentOverride` (with `userAgentMetadata`) to Dedicated Worker sessions before `Runtime.runIfWaitingForDebugger`, keeping Web Worker `navigator.languages`, `userAgentData`, and `Intl` timezone identical to the page.
+  - Scoped `Network.loadingFailed` (`type == "Document"`) navigation aborts to the owning frame's uncommitted active navigation loader (`req_frames` / `req_loaders` / `committed_nav_loaders`) so transient subframe aborts never abort an already-committed main-frame `page.goto()` with `net::ERR_ABORTED`.
+- **Dual-engine README release check (`tests/test_release_e2e.py`)**:
+  - Updated `readme_engine_release()` to select the default `firefox-*` release link cleanly when the README documents both the Firefox and Chromium release links.
+
 ## [0.63.0] - 2026-12-09
 
 ### Changed

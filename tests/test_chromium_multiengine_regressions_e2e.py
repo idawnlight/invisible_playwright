@@ -3031,3 +3031,114 @@ def test_chromium_concurrent_screenshots_never_steal_subframe_clicks_or_fire_res
                 await page.close()
 
     asyncio.run(_run())
+
+
+def test_chromium_client_hints_worker_parity_and_subframe_abort_safety() -> None:
+    """Chromium bridge keeps Client Hints metadata intact, mirrors locale/tz/UA into
+    Dedicated Workers, and never aborts a committed main-frame goto when a transient
+    subframe document request fails with ERR_ABORTED."""
+    html = b"""<!doctype html><html><head><title>Parity</title></head><body>
+    <script>
+      const ifr = document.createElement('iframe');
+      ifr.src = '/slow-subframe';
+      document.body.appendChild(ifr);
+      setTimeout(() => { ifr.remove(); }, 20);
+    </script></body></html>"""
+
+    stop_slow = threading.Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args: Any) -> None:
+            pass
+
+        def do_GET(self) -> None:
+            if self.path == "/slow-subframe":
+                stop_slow.wait(timeout=30.0)
+                try:
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b"late")
+                except OSError:
+                    pass
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(html)))
+            self.end_headers()
+            self.wfile.write(html)
+
+    async def _run() -> None:
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            url = f"http://127.0.0.1:{srv.server_address[1]}/"
+            async with InvisiblePlaywright(
+                backend="chromium",
+                headless=True,
+                seed=42,
+                humanize=False,
+                locale="de-DE",
+                timezone="Europe/Berlin",
+            ) as browser:
+                page = await browser.new_page()
+                resp = await page.goto(url, wait_until="domcontentloaded", timeout=30000)
+                assert resp is not None and resp.status == 200
+                assert await page.title() == "Parity"
+
+                data = await page.evaluate(
+                    """async () => {
+                    const mainHi = await navigator.userAgentData.getHighEntropyValues(
+                        ['brands', 'fullVersionList', 'platform', 'architecture', 'bitness']
+                    );
+                    const workerCode = `
+                        self.onmessage = async () => {
+                            const hi = await navigator.userAgentData.getHighEntropyValues(
+                                ['brands', 'fullVersionList', 'platform', 'architecture', 'bitness']
+                            );
+                            self.postMessage({
+                                languages: Array.from(navigator.languages),
+                                ua: navigator.userAgent,
+                                tz: Intl.DateTimeFormat().resolvedOptions().timeZone,
+                                brands: navigator.userAgentData.brands,
+                                hi,
+                            });
+                        };
+                    `;
+                    const blob = new Blob([workerCode], { type: 'application/javascript' });
+                    const w = new Worker(URL.createObjectURL(blob));
+                    const wres = await new Promise((resolve, reject) => {
+                        w.onmessage = (e) => resolve(e.data);
+                        w.onerror = (e) => reject(new Error(e.message));
+                        w.postMessage('go');
+                    });
+                    w.terminate();
+                    return {
+                        main: {
+                            languages: Array.from(navigator.languages),
+                            ua: navigator.userAgent,
+                            tz: Intl.DateTimeFormat().resolvedOptions().timeZone,
+                            brands: navigator.userAgentData.brands,
+                            hi: mainHi,
+                        },
+                        worker: wres,
+                    };
+                }"""
+                )
+                main, worker = data["main"], data["worker"]
+                assert main["brands"], f"empty navigator.userAgentData.brands: {main}"
+                brand_names = {b["brand"] for b in main["brands"]}
+                assert "Chromium" in brand_names and "Google Chrome" in brand_names
+                assert main["hi"]["platform"] == "Linux"
+                assert main["hi"]["architecture"] == "x86"
+                assert main["hi"]["bitness"] == "64"
+                assert worker["languages"] == main["languages"]
+                assert worker["ua"] == main["ua"]
+                assert worker["tz"] == main["tz"] == "Europe/Berlin"
+                assert worker["brands"] == main["brands"]
+                await page.close()
+        finally:
+            stop_slow.set()
+            srv.shutdown()
+            srv.server_close()
+
+    asyncio.run(_run())

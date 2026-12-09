@@ -100,8 +100,9 @@ def readme_browser_example() -> str:
 def readme_engine_release() -> tuple[str, str]:
     matches = re.findall(r"https://github\.com/([^\s/)]+/[^\s/)]+)/releases/tag/([^\s)]+)",
                          README.read_text(encoding="utf-8"))
-    assert len(set(matches)) == 1, "README must identify one default engine release"
-    return matches[0]
+    firefox = [(repo, tag) for repo, tag in matches if tag.startswith("firefox-")]
+    assert len(set(firefox)) == 1, "README must identify one default engine release"
+    return firefox[0]
 
 
 def run_readme_block(lines, *, cwd: Path, env: dict):

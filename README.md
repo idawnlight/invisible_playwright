@@ -31,7 +31,7 @@ python3 -m venv .venv
 python -m pip install --upgrade pip
 python -m pip install \
   "invisible-core @ git+https://github.com/idawnlight/invisible_core.git@v162.87.0" \
-  "invisible-playwright @ git+https://github.com/idawnlight/invisible_playwright.git@v0.63.0"
+  "invisible-playwright @ git+https://github.com/idawnlight/invisible_playwright.git@v0.63.1"
 ```
 
 See [the installation guide](docs/installation.md) for Ubuntu/Linux system

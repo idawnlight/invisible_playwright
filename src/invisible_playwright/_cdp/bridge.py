@@ -15,6 +15,7 @@ import math
 import os
 from pathlib import Path
 import queue
+import re
 import secrets
 import signal
 import subprocess
@@ -961,6 +962,10 @@ class _PageSessionState:
     req_sessions: Dict[str, str] = field(default_factory=dict)
     # requestId -> (frame_id, is_navigation)
     req_frames: Dict[str, tuple[str, bool]] = field(default_factory=dict)
+    # requestId -> CDP loaderId from Network.requestWillBeSent
+    req_loaders: Dict[str, str] = field(default_factory=dict)
+    # loaderIds that have already committed via Page.frameNavigated (cannot later abort)
+    committed_nav_loaders: set[str] = field(default_factory=set)
     # requestId -> exact Blink ResourceType ("Fetch" vs "XHR") from Network.requestWillBeSent
     req_types: Dict[str, str] = field(default_factory=dict)
     sent_requests: set[str] = field(default_factory=set)
@@ -1937,6 +1942,7 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                 if old_id in state.paused_requests:
                     continue
                 state.req_frames.pop(old_id, None)
+                state.req_loaders.pop(old_id, None)
                 state.req_types.pop(old_id, None)
                 state.req_sessions.pop(old_id, None)
                 state.unpaused_requests.pop(old_id, None)
@@ -2260,6 +2266,27 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                     {"cacheDisabled": True},
                     session=child_sid,
                 )
+            if ctx.timezone_id:
+                self._raw.post(
+                    "Emulation.setTimezoneOverride",
+                    {"timezoneId": ctx.timezone_id},
+                    session=child_sid,
+                )
+            if ctx.locale:
+                primary_locale = ctx.locale.split(",")[0].strip()
+                if primary_locale:
+                    self._raw.post(
+                        "Emulation.setLocaleOverride",
+                        {"locale": primary_locale},
+                        session=child_sid,
+                    )
+            ua_params = self._build_ua_override_params(ctx)
+            if ua_params is not None:
+                self._raw.post(
+                    "Emulation.setUserAgentOverride",
+                    ua_params,
+                    session=child_sid,
+                )
             if ctx.extra_headers:
                 state.had_extra_headers.add(child_sid)
                 self._raw.post(
@@ -2547,6 +2574,60 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
             except juggler_conn.TargetClosedError:
                 pass
 
+    def _build_ua_override_params(
+        self, ctx: _ContextState
+    ) -> Optional[Dict[str, Any]]:
+        if not (ctx.user_agent or ctx.accept_languages):
+            return None
+        ua = ctx.user_agent or self._user_agent
+        params: Dict[str, Any] = {"userAgent": ua}
+        if ctx.accept_languages:
+            params["acceptLanguage"] = ctx.accept_languages
+        # Preserve authentic Client Hints metadata so Emulation.setUserAgentOverride
+        # never blanks navigator.userAgentData.brands / fullVersionList / platform.
+        prod_match = re.search(r"(\d+\.\d+\.\d+\.\d+)", self._version_product or "")
+        ua_match = re.search(r"(?:Chrome|Chromium)/(\d+(?:\.\d+)*)", ua or "")
+        if ua_match:
+            ua_ver = ua_match.group(1)
+            major = ua_ver.split(".")[0]
+            if prod_match and prod_match.group(1).split(".")[0] == major:
+                full_ver = prod_match.group(1)
+            elif ua_ver.count(".") == 3 and not ua_ver.endswith(".0.0.0"):
+                full_ver = ua_ver
+            else:
+                full_ver = f"{major}.0.0.0"
+            if "Windows" in ua:
+                plat, plat_ver = "Windows", "15.0.0"
+            elif "Macintosh" in ua or "Mac OS X" in ua:
+                plat, plat_ver = "macOS", "15.0.0"
+            elif "Android" in ua:
+                plat, plat_ver = "Android", "14.0.0"
+            else:
+                plat, plat_ver = "Linux", ""
+            mobile = ("Mobile" in ua) or ("Android" in ua)
+            params["userAgentMetadata"] = {
+                "brands": [
+                    {"brand": "Google Chrome", "version": major},
+                    {"brand": "Chromium", "version": major},
+                    {"brand": "Not/A)Brand", "version": "24"},
+                ],
+                "fullVersionList": [
+                    {"brand": "Google Chrome", "version": full_ver},
+                    {"brand": "Chromium", "version": full_ver},
+                    {"brand": "Not/A)Brand", "version": "24.0.0.0"},
+                ],
+                "fullVersion": full_ver,
+                "platform": plat,
+                "platformVersion": plat_ver,
+                "architecture": "x86",
+                "model": "",
+                "mobile": mobile,
+                "bitness": "64",
+                "wow64": False,
+                "formFactors": ["Mobile"] if mobile else ["Desktop"],
+            }
+        return params
+
     def _apply_ctx_to_session(
         self,
         state: _PageSessionState,
@@ -2614,12 +2695,8 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                         )
                     except juggler_conn.ProtocolError:
                         pass
-        if ctx.user_agent or ctx.accept_languages:
-            ua_params: Dict[str, Any] = {
-                "userAgent": ctx.user_agent or self._user_agent
-            }
-            if ctx.accept_languages:
-                ua_params["acceptLanguage"] = ctx.accept_languages
+        ua_params = self._build_ua_override_params(ctx)
+        if ua_params is not None:
             _emit("Emulation.setUserAgentOverride", ua_params)
         if any(
             v is not None
@@ -3457,6 +3534,7 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
             state.frame_sessions[fid] = raw_sid
             nav_id = frame.get("loaderId") or f"nav-{fid}-{state.epoch}"
             state.nav_loaders[fid] = nav_id
+            state.committed_nav_loaders.add(nav_id)
             if not frame.get("parentId") and raw_sid == page_sid:
                 state.main_frame_id = fid
             self.dispatch_event(
@@ -3671,6 +3749,8 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                 if raw_sid != page_sid or req_id not in state.req_sessions:
                     state.req_sessions[req_id] = raw_sid
                 state.req_frames[req_id] = (fid, is_nav)
+                if params.get("loaderId"):
+                    state.req_loaders[req_id] = str(params["loaderId"])
                 if params.get("type"):
                     state.req_types[req_id] = str(params["type"])
                 deferred = state.deferred_paused.pop(req_id, None)
@@ -3815,7 +3895,8 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                     self.dispatch_event("Network.requestWillBeSent", unpaused, page_sid)
             err_text = params.get("errorText") or "net::ERR_FAILED"
             if params.get("type") == "Document":
-                fid = params.get("frameId")
+                req_info = state.req_frames.get(req_id) if req_id else None
+                fid = params.get("frameId") or (req_info[0] if req_info else None)
                 if not fid:
                     if raw_sid != page_sid:
                         for cand_fid, cand_sid in state.frame_sessions.items():
@@ -3823,17 +3904,30 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                                 fid = cand_fid
                                 break
                     fid = fid or state.main_frame_id
-                nav_id = state.nav_loaders.get(fid) or req_id
-                nav_err = (
-                    "Download is starting"
-                    if (was_attachment and "ERR_ABORTED" in err_text)
-                    else err_text
+                active_nav = state.nav_loaders.get(fid)
+                req_loader = state.req_loaders.get(req_id) if req_id else None
+                nav_id = active_nav or req_loader or req_id
+                # Only abort a frame's navigation when it has not already committed
+                # and the failed Document request actually belongs to that active
+                # navigation loader (never when a transient subframe/iframe load
+                # aborts after the main document has already committed).
+                matches_active = (
+                    active_nav is None
+                    or req_loader == active_nav
+                    or req_id == active_nav
+                    or (was_attachment and "ERR_ABORTED" in err_text)
                 )
-                self.dispatch_event(
-                    "Page.navigationAborted",
-                    {"frameId": fid, "navigationId": nav_id, "errorText": nav_err},
-                    page_sid,
-                )
+                if nav_id and nav_id not in state.committed_nav_loaders and matches_active:
+                    nav_err = (
+                        "Download is starting"
+                        if (was_attachment and "ERR_ABORTED" in err_text)
+                        else err_text
+                    )
+                    self.dispatch_event(
+                        "Page.navigationAborted",
+                        {"frameId": fid, "navigationId": nav_id, "errorText": nav_err},
+                        page_sid,
+                    )
             self.dispatch_event(
                 "Network.requestFailed",
                 {
