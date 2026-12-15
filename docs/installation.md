@@ -7,8 +7,8 @@ nav_order: 1
 
 # Installation
 
-This guide installs `invisible_playwright 0.63.1` and `invisible_core 162.87.0`
-(tags `v0.63.1` and `v162.87.0`), supporting both native stealth engines out of
+This guide installs `invisible_playwright 0.63.2` and `invisible_core 162.87.1`
+(tags `v0.63.2` and `v162.87.1`), supporting both native stealth engines out of
 the box:
 
 - **Firefox 162.0** (`backend="firefox"`, default) from
@@ -53,11 +53,11 @@ python3 -m venv .venv
 . .venv/bin/activate
 python -m pip install --upgrade pip
 python -m pip install \
-  "invisible-core @ git+https://github.com/idawnlight/invisible_core.git@v162.87.0" \
-  "invisible-playwright @ git+https://github.com/idawnlight/invisible_playwright.git@v0.63.1"
+  "invisible-core @ git+https://github.com/idawnlight/invisible_core.git@v162.87.1" \
+  "invisible-playwright @ git+https://github.com/idawnlight/invisible_playwright.git@v0.63.2"
 ```
 
-The wrapper requires `invisible-core==162.87.0`; supplying both references
+The wrapper requires `invisible-core==162.87.1`; supplying both references
 selects the exact paired core directly. Add `[remote]` to `invisible-playwright`
 (or `pip install "websockets>=13"`) if you plan to serve a browser over
 WebSocket with `launch_server()`. The Playwright Python client is bundled
@@ -151,12 +151,12 @@ the browser release archives, and install without network access:
 
 ```bash
 python -m pip wheel --wheel-dir wheelhouse \
-  "invisible-core @ git+https://github.com/idawnlight/invisible_core.git@v162.87.0" \
-  "invisible-playwright @ git+https://github.com/idawnlight/invisible_playwright.git@v0.63.1"
+  "invisible-core @ git+https://github.com/idawnlight/invisible_core.git@v162.87.1" \
+  "invisible-playwright @ git+https://github.com/idawnlight/invisible_playwright.git@v0.63.2"
 
 # On the offline target machine:
 python -m pip install --no-index --find-links wheelhouse \
-  invisible-core==162.87.0 invisible-playwright==0.63.1
+  invisible-core==162.87.1 invisible-playwright==0.63.2
 ```
 
 ## Update

@@ -197,6 +197,18 @@ def test_the_stub_declares_its_python_version_independently(tmp_path):
     assert "VERSION:19.2.0" in r.stdout, r.stdout
 
 
+import shlex
+
+
+def _assert_remedy_in(err: str, remedy: str) -> None:
+    if remedy in err:
+        return
+    parts = shlex.split(remedy)
+    assert parts, remedy
+    normalized = remedy.replace(parts[0], os.path.abspath(parts[0]), 1)
+    assert normalized in err, f"expected {remedy!r} (or {normalized!r}) in {err!r}"
+
+
 def test_import_fails_loudly_when_the_core_has_no_seal(tmp_path):
     """S1: the whole silent stale-core field population, converted into one
     message the user can act on.
@@ -211,7 +223,7 @@ def test_import_fails_loudly_when_the_core_has_no_seal(tmp_path):
     err = " ".join(r.stderr.split())
     assert "ImportError" in r.stderr, r.stderr
     assert "invisible_core.seal" in err, err
-    assert _pin.reinstall_command() in err, err
+    _assert_remedy_in(err, _pin.reinstall_command())
 
 
 def test_a_core_whose_seal_json_is_gone_gets_the_message_not_a_traceback(tmp_path):
@@ -233,7 +245,7 @@ def test_a_core_whose_seal_json_is_gone_gets_the_message_not_a_traceback(tmp_pat
     err = " ".join(r.stderr.split())
     assert "ImportError" in err, err
     assert "seal.json" in err, err
-    assert _pin.reinstall_command() in err, err
+    _assert_remedy_in(err, _pin.reinstall_command())
     assert not re.search(r"invisible-core==\d", err), err
 
 

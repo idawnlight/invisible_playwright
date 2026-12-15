@@ -4,6 +4,20 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.63.2] - 2026-12-15
+
+### Fixed
+- **Screenshot `mask` / `mask_color` support across Firefox and Chromium (`_juggler/server.py`)**:
+  - Rendered solid overlays (default `#FF00FF` or caller-specified `mask_color`) over all matched mask locators in document coordinates across page, clipped, and element screenshots, removing overlays in `finally` and raising `ProtocolException` instead of silently returning unmasked content if mask application fails.
+- **Download lifecycle wakeup on context close (`_juggler/server.py`)**:
+  - Made `ArtifactDispatcher.report_finished` idempotent and woke in-flight `download.failure()` waiters with `"canceled"` inside `released()`, preventing context closure mid-download from permanently blocking transport worker threads.
+- **Polling interval and deadline enforcement in `wait_for_function()` (`_juggler/server.py`)**:
+  - Honored numeric `polling` (`pollingInterval` in ms) and checked the deadline before scheduling or evaluating another predicate turn, preventing post-deadline evaluations.
+- **Cross-process Chromium binary install locking (`_cdp/engine.py`, paired with `invisible_core 162.87.1`)**:
+  - Serialized concurrent cold installs via `invisible_core.download.file_lock`, re-checked verified target directories before swapping so concurrent installers never delete a completed installation, and restored prior directories on `os.replace` failure.
+- **Relative Python interpreter path compatibility (`tests/test_core_pin.py`, `tests/test_seal_floor.py`)**:
+  - Normalized the interpreter prefix when comparing subprocess remedy output so running pytest via relative paths such as `../.venv-fork/bin/python` passes cleanly.
+
 ## [0.63.1] - 2026-12-09
 
 ### Fixed

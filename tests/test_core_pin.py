@@ -220,6 +220,27 @@ def test_the_cli_surface_of_this_module_is_intact():
 
 # ── the prelude: the part that cannot be delegated ──────────────────────────
 
+import shlex
+
+
+def _assert_remedy_in(err: str, remedy: str) -> None:
+    """Compare the remedy's interpreter by absolute path and its arguments verbatim.
+
+    Running pytest via a relative interpreter path such as
+    ``../.venv-fork/bin/python`` leaves the parent's ``sys.executable``
+    relative while the child subprocess normalizes its own ``sys.executable``
+    to an absolute path.
+    """
+    if remedy in err:
+        return
+    parts = shlex.split(remedy)
+    assert parts, remedy
+    # Replace only the interpreter prefix with its normalized absolute path,
+    # preserving the exact quoting produced by format_command().
+    normalized = remedy.replace(parts[0], os.path.abspath(parts[0]), 1)
+    assert normalized in err, f"expected {remedy!r} (or {normalized!r}) in {err!r}"
+
+
 def test_a_core_too_old_to_carry_the_check_is_refused_by_name(tmp_path):
     """A core with no invisible_core.pin cannot run the comparison, and cannot
     say so itself. This is the message that population sees on first upgrade."""
@@ -229,14 +250,14 @@ def test_a_core_too_old_to_carry_the_check_is_refused_by_name(tmp_path):
     err = " ".join(r.stderr.split())
     assert "ImportError" in err, err
     assert "invisible_core.pin" in err, err
-    assert REMEDY in err, err
+    _assert_remedy_in(err, REMEDY)
 
 
 def test_that_refusal_uses_the_installed_source_and_declared_pin(tmp_path):
     """The recovery command comes from installed metadata, including Git sources."""
     r = run_import(stub_core(tmp_path, name="ancient2"))
     err = " ".join(r.stderr.split())
-    assert REMEDY in err, err
+    _assert_remedy_in(err, REMEDY)
     if "git+" in REMEDY:
         assert "idawnlight/invisible_core.git@v" in err
         assert "idawnlight/invisible_playwright.git@" in err
@@ -259,7 +280,7 @@ def test_a_core_whose_own_dependency_is_missing_is_not_reported_as_too_old(tmp_p
     assert "a_dependency_that_was_never_installed" in err, err
     assert "--no-deps" in err, err
     assert "too old" not in err, err
-    assert REMEDY in err, err
+    _assert_remedy_in(err, REMEDY)
 
 
 def test_the_prelude_is_the_first_thing_the_package_does(tmp_path):

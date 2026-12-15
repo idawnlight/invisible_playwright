@@ -33,6 +33,7 @@ import contextlib
 import json
 import os
 import pathlib
+import uuid
 import queue
 import sys
 import tempfile
@@ -2207,11 +2208,34 @@ class FrameDispatcher(Dispatcher):
         reads of the page's own additions is still the page's, so the interval
         stays coarse.
         """
-        deadline = Deadline(self._timeout(params))
+        timeout_s = self._timeout(params)
+        deadline = Deadline(timeout_s)
         expression = params["expression"]
+        polling_ms = params.get("pollingInterval")
+        if polling_ms is not None:
+            try:
+                interval_s = float(polling_ms) / 1000.0
+            except (TypeError, ValueError) as exc:
+                raise ProtocolException(
+                    f"invalid pollingInterval: {polling_ms!r}"
+                ) from exc
+            if interval_s < 0:
+                raise ProtocolException(
+                    f"pollingInterval must be non-negative, got {polling_ms!r}"
+                )
+        else:
+            interval_s = 0.05
+
         predicate = _Predicate(self.injected, self.frame_id, params,
                                objects=_object_lookup(self))
+        first = True
         while True:
+            if not first and deadline.passed():
+                predicate.release()
+                raise TimeoutError(
+                    "the expression never became truthy in %.0fs: %s"
+                    % (timeout_s, expression[:120]))
+            first = False
             # ⛔ A NAVIGATION DOES NOT END THE POLL. Each turn is one command
             # (the caller's code is never sent twice, [B285]), and a world that
             # went under it means the next turn evaluates the script in the new
@@ -2235,14 +2259,23 @@ class FrameDispatcher(Dispatcher):
                 # '_object'` raised inside the client on a call that had just
                 # succeeded. It stayed hidden while the poll timed out first.
                 return {"handle": self._handle_from_caller(remote).channel}
-            if deadline.passed():
+            remaining = deadline.left()
+            if remaining is not None and remaining <= 0:
                 predicate.release()
                 # A TimeoutError, which the client receives as Playwright's,
                 # as upstream raises for this wait (until 0.34.0 a plain Error).
                 raise TimeoutError(
                     "the expression never became truthy in %.0fs: %s"
-                    % (self._timeout(params), expression[:120]))
-            time.sleep(0.05)
+                    % (timeout_s, expression[:120]))
+            if remaining is not None and interval_s > 0 and interval_s >= remaining:
+                time.sleep(remaining)
+                predicate.release()
+                raise TimeoutError(
+                    "the expression never became truthy in %.0fs: %s"
+                    % (timeout_s, expression[:120]))
+            step = interval_s if remaining is None else min(interval_s, remaining)
+            if step > 0:
+                time.sleep(step)
 
     def op_expect(self, params: Dict) -> Any:
         """`expect(...)`: the condition polled until it holds, within the
@@ -4624,6 +4657,113 @@ class PageDispatcher(Dispatcher):
         self.send("Page.setEmulatedMedia", out)
         return None
 
+    def _install_screenshot_masks(self, masks: List[Dict], mask_color: str) -> Optional[str]:
+        """Paint solid overlays over every matched mask locator in document coordinates.
+
+        Returns the overlay container id to remove in ``finally``, or ``None`` if
+        none of the selectors matched a visible box. Raises ``ProtocolException``
+        if a mask cannot be resolved or rendered, so unmasked content is never
+        returned silently.
+        """
+        if not isinstance(mask_color, str) or not mask_color.strip():
+            raise ProtocolException(f"Invalid screenshot maskColor: {mask_color!r}")
+        scroll = self.injected.evaluate(
+            self.frame.frame_id,
+            "({x: window.scrollX || 0, y: window.scrollY || 0})",
+        ) or {"x": 0, "y": 0}
+        scroll_x = float(scroll.get("x") or 0)
+        scroll_y = float(scroll.get("y") or 0)
+
+        boxes: List[Dict[str, float]] = []
+        for entry in masks:
+            if not isinstance(entry, dict):
+                raise ProtocolException(f"Invalid screenshot mask entry: {entry!r}")
+            frame_ref = entry.get("frame")
+            selector = entry.get("selector")
+            guid = frame_ref.get("guid") if isinstance(frame_ref, dict) else None
+            if not guid or not isinstance(selector, str):
+                raise ProtocolException(f"Invalid screenshot mask entry: {entry!r}")
+            try:
+                target_frame = self.server.object(guid)
+            except Exception as exc:
+                raise ProtocolException(f"Mask frame is unavailable: {guid}") from exc
+            try:
+                handles = self.injected.query_selector_all(target_frame.frame_id, selector)
+            except Exception as exc:
+                raise ProtocolException(
+                    f"Failed to query screenshot mask selector {selector!r}: {exc}"
+                ) from exc
+            for oid in handles:
+                try:
+                    box = self.injected.bounding_box(target_frame.frame_id, oid)
+                finally:
+                    try:
+                        self.injected.dispose(target_frame.frame_id, oid)
+                    except Exception:
+                        pass
+                if box and box["width"] > 0 and box["height"] > 0:
+                    boxes.append({
+                        "x": float(box["x"]) + scroll_x,
+                        "y": float(box["y"]) + scroll_y,
+                        "width": float(box["width"]),
+                        "height": float(box["height"]),
+                    })
+
+        if not boxes:
+            return None
+
+        mask_id = f"__invpw_mask_{uuid.uuid4().hex}"
+        install_fn = """(_injected, id, color, rects) => {
+            const root = document.documentElement || document.body;
+            if (!root) return false;
+            const prev = document.getElementById(id);
+            if (prev) prev.remove();
+            const host = document.createElement('div');
+            host.id = id;
+            host.style.cssText =
+                'position:absolute;left:0;top:0;width:0;height:0;overflow:visible;' +
+                'pointer-events:none;z-index:2147483647;margin:0;padding:0;border:0;';
+            for (const r of rects) {
+                const el = document.createElement('div');
+                el.style.position = 'absolute';
+                el.style.left = r.x + 'px';
+                el.style.top = r.y + 'px';
+                el.style.width = r.width + 'px';
+                el.style.height = r.height + 'px';
+                el.style.backgroundColor = color;
+                el.style.pointerEvents = 'none';
+                el.style.margin = '0';
+                el.style.padding = '0';
+                el.style.border = '0';
+                el.style.boxSizing = 'border-box';
+                host.appendChild(el);
+            }
+            root.appendChild(host);
+            void host.offsetHeight;
+            return true;
+        }"""
+        try:
+            applied = self.injected.call(
+                self.frame.frame_id, install_fn, mask_id, mask_color, boxes
+            )
+        except Exception as exc:
+            raise ProtocolException(f"Failed to apply screenshot mask: {exc}") from exc
+        if not applied:
+            raise ProtocolException("Failed to apply screenshot mask: document root unavailable")
+        return mask_id
+
+    def _remove_screenshot_masks(self, mask_id: Optional[str]) -> None:
+        if not mask_id:
+            return
+        remove_fn = """(_injected, id) => {
+            const el = document.getElementById(id);
+            if (el) el.remove();
+        }"""
+        try:
+            self.injected.call(self.frame.frame_id, remove_fn, mask_id)
+        except Exception:
+            pass
+
     def op_screenshot(self, params: Dict) -> Any:
         """⛔ The engine answers base64 and the client wants base64: it does
         NOT want bytes. Decoding here would send a str() of a bytes object."""
@@ -4677,13 +4817,21 @@ class PageDispatcher(Dispatcher):
             else:
                 clip = {"x": box["x"], "y": box["y"],
                         "width": box["width"], "height": box["height"]}
-        result = self.send("Page.screenshot", only_set({
-            "mimeType": "image/jpeg" if params.get("type") == "jpeg"
-                        else "image/png",
-            "clip": clip,
-            "quality": params.get("quality"),
-            "omitDeviceScaleFactor": params.get("scale") == "css",
-        }), timeout=self.frame._timeout(params)) or {}
+        masks = params.get("mask") or []
+        mask_id: Optional[str] = None
+        if masks:
+            mask_color = params.get("maskColor") or "#FF00FF"
+            mask_id = self._install_screenshot_masks(masks, mask_color)
+        try:
+            result = self.send("Page.screenshot", only_set({
+                "mimeType": "image/jpeg" if params.get("type") == "jpeg"
+                            else "image/png",
+                "clip": clip,
+                "quality": params.get("quality"),
+                "omitDeviceScaleFactor": params.get("scale") == "css",
+            }), timeout=self.frame._timeout(params)) or {}
+        finally:
+            self._remove_screenshot_masks(mask_id)
         # ⛔ BASE64 IN, BASE64 OUT. The client decodes it; decoding here and
         # handing back bytes puts a str() of a bytes object in the answer.
         return {"binary": result.get("data")}
@@ -5250,19 +5398,26 @@ class ArtifactDispatcher(Dispatcher):
         super().__init__(server, parent, {"absolutePath": path})
 
     def report_finished(self, error: Optional[str]) -> None:
+        if self.finished.is_set():
+            return
         self.error = error
         self.finished.set()
 
     def released(self) -> None:
         """⛔ THE BROWSER'S INDEX BY UUID LET GO TOO: it kept every download of
         every context for the life of the browser, the path and the Event
-        with it."""
+        with it. Any in-flight failure()/waiter is also woken with 'canceled' so
+        closing a context mid-download never wedges a transport worker thread."""
         self.parent.browser._artifacts.pop(self.uuid, None)
+        if not self.finished.is_set():
+            self.report_finished("canceled")
 
     def _wait(self) -> None:
         while not self.finished.wait(0.2):
             if self.disposed:
                 raise ProtocolException("Target page, context or browser has been closed")
+        if self.disposed:
+            raise ProtocolException("Target page, context or browser has been closed")
         if self.error:
             raise ProtocolException(self.error)
 
