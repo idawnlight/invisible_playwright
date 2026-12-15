@@ -303,9 +303,15 @@ def _build_chromium_archive(tmp_path: Path) -> tuple[bytes, str]:
 
 
 def test_cdp_engine_concurrent_install_lock_and_rollback(tmp_path: Path, monkeypatch):
+    import platform
+
     archive_bytes, expected_sha = _build_chromium_archive(tmp_path)
     cache_dir = tmp_path / "cr-cache"
     monkeypatch.setenv("INVISIBLE_CHROMIUM_CACHE_DIR", str(cache_dir))
+
+    sys_key = f"{platform.system().lower()}-{platform.machine().lower()}"
+    if sys_key == "linux-amd64":
+        sys_key = "linux-x86_64"
 
     seal_path = tmp_path / "seal.json"
     seal_path.write_text(
@@ -313,7 +319,7 @@ def test_cdp_engine_concurrent_install_lock_and_rollback(tmp_path: Path, monkeyp
             "tag": "chromium-lock-test-r1",
             "version": "159.0.8154.58",
             "assets": {
-                "linux-x86_64": {
+                sys_key: {
                     "url": "https://example.invalid/chrome.tar.gz",
                     "sha256": expected_sha,
                     "size_bytes": len(archive_bytes),
