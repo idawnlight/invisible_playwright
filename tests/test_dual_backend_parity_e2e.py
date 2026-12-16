@@ -118,8 +118,9 @@ def parity_server() -> Iterator[str]:
 @pytest.mark.e2e
 @pytest.mark.parametrize("backend", ["firefox", "chromium"])
 def test_sync_dual_backend_stealth_navigation_and_isolation(
-    parity_server: str, backend: str
+    parity_server: str, backend: str, firefox_binary
 ) -> None:
+    binary_path = firefox_binary if backend == "firefox" else None
     with InvisiblePlaywright(
         seed=42,
         backend=backend,
@@ -128,14 +129,19 @@ def test_sync_dual_backend_stealth_navigation_and_isolation(
         timezone="Europe/Berlin",
         locale="en-US",
         pin={"hardware.concurrency": 8},
+        binary_path=binary_path,
     ) as browser:
         assert browser.browser_type.name == backend
         if backend == "firefox":
             from invisible_core.seal import active_seal
             assert browser.version == active_seal().upstream_version
         else:
+            import os
             from invisible_playwright._cdp.engine import load_chromium_seal
-            assert browser.version == load_chromium_seal()["version"]
+            if os.environ.get("INVPW_CHROMIUM_BINARY_PATH") or os.environ.get("INVISIBLE_CHROMIUM_BINARY"):
+                assert browser.version.startswith(load_chromium_seal()["version"].split(".")[0] + ".")
+            else:
+                assert browser.version == load_chromium_seal()["version"]
 
         page = browser.new_page()
         page.goto(f"{parity_server}/")
@@ -187,9 +193,10 @@ def test_sync_dual_backend_stealth_navigation_and_isolation(
 @pytest.mark.e2e
 @pytest.mark.parametrize("backend", ["firefox", "chromium"])
 def test_sync_dual_backend_route_iframe_dialog_and_persistence(
-    parity_server: str, backend: str, tmp_path: Path
+    parity_server: str, backend: str, tmp_path: Path, firefox_binary
 ) -> None:
     profile_dir = tmp_path / f"profile-{backend}"
+    binary_path = firefox_binary if backend == "firefox" else None
 
     with InvisiblePlaywright(
         seed=84,
@@ -199,6 +206,7 @@ def test_sync_dual_backend_route_iframe_dialog_and_persistence(
         timezone="UTC",
         locale="en-US",
         profile_dir=profile_dir,
+        binary_path=binary_path,
     ) as ctx:
         page = ctx.new_page()
         page.route(
@@ -241,6 +249,7 @@ def test_sync_dual_backend_route_iframe_dialog_and_persistence(
         timezone="UTC",
         locale="en-US",
         profile_dir=profile_dir,
+        binary_path=binary_path,
     ) as ctx2:
         page2 = ctx2.new_page()
         page2.goto(f"{parity_server}/")
@@ -250,8 +259,9 @@ def test_sync_dual_backend_route_iframe_dialog_and_persistence(
 @pytest.mark.e2e
 @pytest.mark.parametrize("backend", ["firefox", "chromium"])
 def test_async_dual_backend_and_css_screenshot(
-    parity_server: str, backend: str
+    parity_server: str, backend: str, firefox_binary
 ) -> None:
+    binary_path = firefox_binary if backend == "firefox" else None
     async def _run() -> None:
         async with AsyncInvisiblePlaywright(
             seed=99,
@@ -260,6 +270,7 @@ def test_async_dual_backend_and_css_screenshot(
             humanize=0.25,
             timezone="Asia/Tokyo",
             locale="en-US",
+            binary_path=binary_path,
         ) as browser:
             page = await browser.new_page()
             await page.goto(f"{parity_server}/")
@@ -280,7 +291,7 @@ def test_async_dual_backend_and_css_screenshot(
 
 @pytest.mark.e2e
 def test_simultaneous_firefox_and_chromium_in_single_process(
-    parity_server: str,
+    parity_server: str, firefox_binary
 ) -> None:
     async def _run_both() -> None:
         async with (
@@ -291,6 +302,7 @@ def test_simultaneous_firefox_and_chromium_in_single_process(
                 humanize=0.25,
                 timezone="UTC",
                 locale="en-US",
+                binary_path=firefox_binary,
             ) as fx_browser,
             AsyncInvisiblePlaywright(
                 seed=42,
@@ -338,13 +350,14 @@ def test_simultaneous_firefox_and_chromium_in_single_process(
 @pytest.mark.e2e
 @pytest.mark.parametrize("backend", ["firefox", "chromium"])
 def test_sync_dual_backend_v055_capabilities_parity(
-    parity_server: str, backend: str, tmp_path: Path
+    parity_server: str, backend: str, tmp_path: Path, firefox_binary
 ) -> None:
     """Exercises v0.44..v0.55 features across both Firefox 160 and Chromium 157:
     Locator.screenshot(), page.expose_function() with zero extra globals,
     context.set_offline(True -> False), page.expect_download(), popup adoption,
     and curved Actions.walk server-side pointer motion.
     """
+    binary_path = firefox_binary if backend == "firefox" else None
     with InvisiblePlaywright(
         seed=123,
         backend=backend,
@@ -352,6 +365,7 @@ def test_sync_dual_backend_v055_capabilities_parity(
         humanize=0.35,
         timezone="UTC",
         locale="en-US",
+        binary_path=binary_path,
     ) as browser:
         ctx = browser.new_context(viewport={"width": 900, "height": 700})
         page = ctx.new_page()
@@ -442,7 +456,7 @@ def test_sync_dual_backend_v055_capabilities_parity(
 @pytest.mark.e2e
 @pytest.mark.parametrize("backend", ["firefox", "chromium"])
 def test_launch_server_websocket_dual_backend(
-    parity_server: str, backend: str
+    parity_server: str, backend: str, firefox_binary
 ) -> None:
     """Verifies RemoteServer / launch_server over WebSockets for both backends."""
     from websockets.asyncio.client import connect
@@ -503,6 +517,7 @@ def test_launch_server_websocket_dual_backend(
         headless=True,
         timezone="UTC",
         locale="en-US",
+        binary_path=(firefox_binary if backend == "firefox" else None),
     ) as server:
         assert server.ws_endpoint.startswith("ws://")
         bname, title = asyncio.run(asyncio.wait_for(_drive_ws(server.ws_endpoint), 60))
@@ -512,7 +527,7 @@ def test_launch_server_websocket_dual_backend(
 
 @pytest.mark.e2e
 def test_firefox_160_r2_webgpu_owngl_and_fission_oopif(
-    parity_server: str,
+    parity_server: str, firefox_binary
 ) -> None:
     """Verifies Firefox 160 r2 native firefox-66 upgrades: bundled lavapipe WebGPU,
     bundled llvmpipe WebGL2, and Fission Strategy 1 cross-origin OOPIF interaction.
@@ -547,6 +562,7 @@ def test_firefox_160_r2_webgpu_owngl_and_fission_oopif(
                 headless=True,
                 timezone="UTC",
                 locale="en-US",
+                binary_path=firefox_binary,
             ) as browser:
                 page = browser.new_page()
                 page.goto(f"{parity_server}/")
@@ -586,5 +602,4 @@ def test_firefox_160_r2_webgpu_owngl_and_fission_oopif(
                 assert gpu_probe["featureCount"] >= 8
         finally:
             cross_srv.shutdown()
-
 

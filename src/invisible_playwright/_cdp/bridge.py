@@ -238,6 +238,12 @@ _ABORT_REASON_MAP = {
     "failed": "Failed",
 }
 
+# Match Firefox Juggler ResponseStorage bounds: 100 MiB total, 10 MiB per response.
+_CDP_NETWORK_ENABLE_PARAMS: Dict[str, Any] = {
+    "maxTotalBufferSize": 100 * 1024 * 1024,
+    "maxResourceBufferSize": 10 * 1024 * 1024,
+}
+
 _JUGGLER_TO_CDP_PERMISSIONS = {
     "geo": "geolocation",
     "geolocation": "geolocation",
@@ -2073,7 +2079,11 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                 "Page.setLifecycleEventsEnabled", {"enabled": True}, session=session_id
             )
             self._raw.post("DOM.enable", session=session_id)
-            self._raw.post("Network.enable", session=session_id)
+            self._raw.post(
+                "Network.enable",
+                _CDP_NETWORK_ENABLE_PARAMS,
+                session=session_id,
+            )
             self._raw.post("Runtime.enable", {}, session=session_id)
             state.runtime_enabled_sessions.add(session_id)
             self._ensure_utility_world_script(state, session_id, use_post=True)
@@ -2198,7 +2208,11 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                 "Page.setLifecycleEventsEnabled", {"enabled": True}, session=child_sid
             )
             self._raw.post("DOM.enable", session=child_sid)
-            self._raw.post("Network.enable", session=child_sid)
+            self._raw.post(
+                "Network.enable",
+                _CDP_NETWORK_ENABLE_PARAMS,
+                session=child_sid,
+            )
             self._raw.post("Runtime.enable", {}, session=child_sid)
             state.runtime_enabled_sessions.add(child_sid)
             self._ensure_utility_world_script(state, child_sid, use_post=True)
@@ -2258,7 +2272,11 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
             state.worker_frames[child_sid] = worker_fid
 
         try:
-            self._raw.post("Network.enable", session=child_sid)
+            self._raw.post(
+                "Network.enable",
+                _CDP_NETWORK_ENABLE_PARAMS,
+                session=child_sid,
+            )
             ctx = self._get_ctx(state.context_id)
             if ctx.cache_disabled:
                 self._raw.post(
@@ -2974,6 +2992,13 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                     else:
                         parent_st = self._child_to_page.pop(child_sid, None)
                         if parent_st is not None:
+                            for p_net_id in [
+                                nid
+                                for nid, sid in list(parent_st.paused_sessions.items())
+                                if sid == child_sid
+                            ]:
+                                parent_st.paused_sessions.pop(p_net_id, None)
+                                parent_st.paused_requests.pop(p_net_id, None)
                             parent_st.crashed_sessions.discard(child_sid)
                             was_worker = child_sid in parent_st.worker_sessions
                             was_child = child_sid in parent_st.child_sessions
@@ -3029,6 +3054,8 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                 self._raw.fail_sessions_pending(
                     detached_sids, "Target closed", closed=True
                 )
+                if st:
+                    self._abort_page_paused_requests(st, clear_tracking=True)
                 with self._ctx_cv:
                     self._ctx_cv.notify_all()
                 for p_sid, d_req in flushed_paused:
@@ -4141,16 +4168,12 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
             )
 
         if method == "Heap.collectGarbage":
-            for st in list(self._pages.values()):
-                for s in [st.session_id, *list(st.child_sessions)]:
-                    try:
-                        self._raw.send(
-                            "HeapProfiler.collectGarbage",
-                            session=s,
-                            timeout=5.0,
-                        )
-                    except (juggler_conn.TargetClosedError, juggler_conn.ProtocolError):
-                        pass
+            sessions: List[str] = []
+            with self._lock:
+                for st in list(self._pages.values()):
+                    sessions.append(st.session_id)
+                    sessions.extend(list(st.child_sessions))
+            self._collect_memory(sessions, timeout=5.0)
             return {}
 
         # Context-level stateful configuration commands
@@ -4406,16 +4429,9 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
             )
 
         if method == "Heap.collectGarbage":
-            for s in [session_id, *list(state.child_sessions)]:
-                try:
-                    self._raw.send(
-                        "HeapProfiler.collectGarbage",
-                        {},
-                        session=s,
-                        timeout=timeout,
-                    )
-                except (juggler_conn.TargetClosedError, juggler_conn.ProtocolError):
-                    pass
+            with self._lock:
+                sessions = [session_id, *list(state.child_sessions)]
+            self._collect_memory(sessions, timeout=timeout)
             return {}
 
         if method == "Page.setInitScripts":
@@ -4487,6 +4503,7 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
             return {"success": True}
 
         if method == "Page.close":
+            self._abort_page_paused_requests(state)
             if p.get("runBeforeUnload"):
                 self._raw.send("Page.close", {}, session=session_id, timeout=timeout)
             else:
@@ -5450,6 +5467,60 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
             return {}
 
         raise juggler_conn.ProtocolError(f"Unsupported page command: {method}")
+
+    def _abort_page_paused_requests(
+        self, state: _PageSessionState, *, clear_tracking: bool = False
+    ) -> None:
+        with self._lock:
+            paused = list(state.paused_requests.items())
+            paused_sids = dict(state.paused_sessions)
+            req_sids = dict(state.req_sessions)
+            state.paused_requests.clear()
+            state.paused_sessions.clear()
+            state.deferred_paused.clear()
+            state.unpaused_requests.clear()
+            state.pending_fetch_events.clear()
+            if clear_tracking:
+                state.sent_requests.clear()
+                state.responded_requests.clear()
+                state.finished_requests.clear()
+                state.completed_req_order.clear()
+                state.req_sessions.clear()
+                state.req_frames.clear()
+                state.req_loaders.clear()
+                state.req_types.clear()
+        for net_id, fetch_id in paused:
+            req_sid = paused_sids.get(net_id) or req_sids.get(net_id) or state.session_id
+            try:
+                self._raw.post(
+                    "Fetch.failRequest",
+                    {"requestId": fetch_id, "errorReason": "Aborted"},
+                    session=req_sid,
+                )
+            except Exception:
+                pass
+
+    def _collect_memory(
+        self, sessions: List[str], *, timeout: Optional[float] = 5.0
+    ) -> None:
+        cmd_timeout = 5.0 if timeout is None else min(float(timeout), 5.0)
+        try:
+            self._raw.send(
+                "Memory.simulatePressureNotification",
+                {"level": "critical"},
+                timeout=cmd_timeout,
+            )
+        except (juggler_conn.TargetClosedError, juggler_conn.ProtocolError):
+            pass
+        for s in sessions:
+            for cmd in (
+                "Memory.forciblyPurgeJavaScriptMemory",
+                "HeapProfiler.collectGarbage",
+            ):
+                try:
+                    self._raw.send(cmd, {}, session=s, timeout=cmd_timeout)
+                except (juggler_conn.TargetClosedError, juggler_conn.ProtocolError):
+                    pass
 
     def close(self) -> None:
         if self._close_called:

@@ -42,6 +42,8 @@ COMMANDS = frozenset({
     "Input.dispatchTouchEvent",
     "Input.insertText",
     "Inspector.enable",
+    "Memory.forciblyPurgeJavaScriptMemory",
+    "Memory.simulatePressureNotification",
     "Network.clearBrowserCookies",
     "Network.emulateNetworkConditions",
     "Network.enable",

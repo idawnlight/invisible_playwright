@@ -45,11 +45,14 @@ def _start_header_recorder():
 
 @pytest.mark.e2e
 @pytest.mark.parametrize("backend", ["firefox", "chromium"])
-def test_context_route_does_not_inject_no_cache_headers(backend):
+def test_context_route_does_not_inject_no_cache_headers(backend, firefox_binary):
     server, recorded = _start_header_recorder()
     port = server.server_address[1]
+    binary_path = firefox_binary if backend == "firefox" else None
     try:
-        with InvisiblePlaywright(backend=backend, seed=42, headless=True) as browser:
+        with InvisiblePlaywright(
+            backend=backend, seed=42, headless=True, binary_path=binary_path
+        ) as browser:
             context = browser.new_context()
             page = context.new_page()
             page.goto(f"http://127.0.0.1:{port}/")

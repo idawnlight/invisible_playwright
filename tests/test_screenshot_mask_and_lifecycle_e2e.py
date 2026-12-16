@@ -79,7 +79,9 @@ def _pixel_at(png_bytes: bytes, x: int, y: int) -> tuple[int, int, int]:
 
 
 @pytest.mark.parametrize("backend", ["firefox", "chromium"])
-def test_screenshot_mask_covers_elements_with_default_custom_multi_clip_and_element(backend: str):
+def test_screenshot_mask_covers_elements_with_default_custom_multi_clip_and_element(
+    backend: str, firefox_binary
+):
     html = b"""<!doctype html><html><head><style>
       html, body { margin: 0; padding: 0; background: #ffffff; }
       #red { position: absolute; left: 40px; top: 40px; width: 80px; height: 80px; background: #ff0000; }
@@ -104,8 +106,15 @@ def test_screenshot_mask_covers_elements_with_default_custom_multi_clip_and_elem
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     try:
         url = f"http://127.0.0.1:{srv.server_address[1]}/"
+        binary_path = firefox_binary if backend == "firefox" else None
         with InvisiblePlaywright(
-            seed=42, backend=backend, headless=True, humanize=False, locale="en-US", timezone="UTC"
+            seed=42,
+            backend=backend,
+            headless=True,
+            humanize=False,
+            locale="en-US",
+            timezone="UTC",
+            binary_path=binary_path,
         ) as browser:
             ctx = browser.new_context(viewport={"width": 400, "height": 300})
             page = ctx.new_page()
@@ -160,7 +169,7 @@ def test_screenshot_mask_covers_elements_with_default_custom_multi_clip_and_elem
         srv.server_close()
 
 
-def test_async_download_failure_resolves_when_context_closes_mid_download():
+def test_async_download_failure_resolves_when_context_closes_mid_download(firefox_binary):
     half_sent = threading.Event()
     release_rest = threading.Event()
     total = 64 * 1024
@@ -201,7 +210,13 @@ def test_async_download_failure_resolves_when_context_closes_mid_download():
         try:
             base = f"http://127.0.0.1:{srv.server_address[1]}/"
             async with AsyncInvisiblePlaywright(
-                seed=42, backend="firefox", headless=True, humanize=False, locale="en-US", timezone="UTC"
+                seed=42,
+                backend="firefox",
+                headless=True,
+                humanize=False,
+                locale="en-US",
+                timezone="UTC",
+                binary_path=firefox_binary,
             ) as browser:
                 ctx = await browser.new_context(accept_downloads=True)
                 page = await ctx.new_page()

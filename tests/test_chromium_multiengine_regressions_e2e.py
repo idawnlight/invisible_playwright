@@ -38,8 +38,17 @@ from urllib.parse import urlsplit
 
 import pytest
 
-from invisible_playwright.async_api import InvisiblePlaywright
+from invisible_playwright.async_api import InvisiblePlaywright as _AsyncInvisiblePlaywright
 from invisible_playwright._pw._impl._errors import Error as PlaywrightError
+
+
+def InvisiblePlaywright(*args: Any, **kwargs: Any) -> _AsyncInvisiblePlaywright:
+    """Honor INVPW_BINARY_PATH / STEALTHFOX_E2E_BINARY for Firefox under local seals."""
+    if kwargs.get("backend", "firefox") == "firefox" and not kwargs.get("binary_path"):
+        ff_bin = os.environ.get("INVPW_BINARY_PATH") or os.environ.get("STEALTHFOX_E2E_BINARY")
+        if ff_bin:
+            kwargs["binary_path"] = ff_bin
+    return _AsyncInvisiblePlaywright(*args, **kwargs)
 
 
 pytestmark = pytest.mark.e2e

@@ -4,6 +4,29 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.64.0] - 2026-12-16
+
+### Changed
+- **Upgraded Firefox engine to Mozilla Firefox 162.0.1 (`firefox-162.0.1-r1`, paired with `invisible_core 162.88.0`)**:
+  - Merged `FIREFOX_162_0_1_RELEASE` (`ce6adfe35a9021167733ceda961c17a59df8928b`) and backported Mozilla Bug 2096698 (`TlsHandshaker` TRR `PrioritizableRunnable` dispatch fix).
+- **Upgraded Chromium engine to Linux Stable `159.0.8154.107` (`chromium-159.0.8154.107-r1`)**:
+  - Updated `_cdp/seal.json` from `chromium-159.0.8154.58-r1` to `chromium-159.0.8154.107-r1` (`2a7b1f031fc4b877e64bbd3fd319b8ebe3d95db2`, V8 `ac27cdef9f6b34eb0df0842974001cc4fcca4dbc`).
+
+### Fixed
+- **Abort pending `route()` requests and release network state on `page.close()` (Firefox + Chromium)**:
+  - Firefox Juggler (`NetworkObserver.js`, `PageHandler.js`): synchronously disposes `PageNetwork` on `Page.close` (`!runBeforeUnload`), `TargetDestroyed`, and `profile-before-change`, aborting all held intercepted channels and rejecting late interceptions.
+  - Chromium CDP (`_cdp/bridge.py`): aborts all pending `Fetch.requestPaused` requests via non-blocking `Fetch.failRequest(errorReason="Aborted")` on `Page.close` and `Target.detachedFromTarget` (including OOPIF child sessions) and clears per-page tracking state.
+- **Browser-level memory reclamation in `page.request_gc()` including BFCache eviction (Firefox + Chromium)**:
+  - Firefox runs `nsIMemoryReporterManager.minimizeMemoryUsage()` before GC/CC; Chromium sends `Memory.simulatePressureNotification(level="critical")`, `Memory.forciblyPurgeJavaScriptMemory`, and `HeapProfiler.collectGarbage` without enabling `Runtime.enable`, preserving cookies, `localStorage`, and session history URLs on both engines.
+- **Bounded `response.body()` storage (Firefox disk-backed streaming + Chromium explicit CDP caps)**:
+  - Firefox streams response bodies to profile-scoped temp files (`10 MiB` per response, `100 MiB` per tab) with immediate mid-stream drop on overflow, Windows-safe close-before-remove ordering, and graceful `ENOSPC` degradation; Chromium declares matching `maxTotalBufferSize`/`maxResourceBufferSize` on `Network.enable`.
+- **Lazy-loaded Linux `lavapipe` Vulkan driver in Firefox**:
+  - Deferred `dlopen` of bundled `lavapipe/libvulkan_lvp.so` from startup (`gfxPlatform::InitWebGPUConfig`) to first `CanvasManagerParent::AllocPWebGPUParent()`, avoiding ~74 MB RSS overhead on non-WebGPU sessions while keeping fail-closed host-Vulkan isolation.
+- **Top-level site partitioning for proxied HTTP connections (`invisible_core 162.88.0`)**:
+  - Enabled `privacy.partition.network_state.connection_with_proxy=true` on Firefox so third-party fetches from distinct eTLD+1 sites never share a proxy socket, matching unproxied Firefox and Chromium.
+- **AMD integrated GPU WebGL persona alignment (`invisible_core 162.88.0`)**:
+  - Updated Windows pool slot `win[3]` (`renoir_21925`) in place to `Radeon R9 200 Series` matching modern Windows ANGLE under `dom/canvas/SanitizeRenderer.cpp`.
+
 ## [0.63.2] - 2026-12-15
 
 ### Fixed
