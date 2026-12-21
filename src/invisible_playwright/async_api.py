@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional, Sequence, Union
 
 from invisible_playwright._pw.async_api import Browser, BrowserContext, Playwright, async_playwright
-from invisible_playwright._pw._impl._browser_context import page_number_reserved
+from invisible_playwright._pw._impl.browser_context import page_number_reserved
 
 from . import _session
 from ._cursor import resolve_cursor_engine

@@ -168,8 +168,10 @@ def _page(engine):
     page = object.__new__(PageDispatcher)
     page.server = server
     page.guid = "page@1"
+    page.parent = None
     page.session = "session-1"
     page.disposed = False
+    server.register(page)
     page._screencast_id = None
     page._screencast_lock = threading.Lock()
     page._screencast_starting = False

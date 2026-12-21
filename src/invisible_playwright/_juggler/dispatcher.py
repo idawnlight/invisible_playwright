@@ -36,7 +36,7 @@ import itertools
 import os
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 
 from . import perimeter, variants
 from ._reaped import after_the_reapers
@@ -44,6 +44,19 @@ from ._threads import ThreadStarter
 # One class for a target that is gone, raised here for a disposed object and
 # by the connection for a closed pipe. Defined there, the lower layer.
 from invisible_core.juggler.connection import TargetClosedError  # noqa: F401 - re-exported on purpose
+
+
+def _iter_channel_guids(value: Any) -> Iterator[str]:
+    """Yield every channel guid (`{"guid": str}`) inside nested protocol data."""
+    if isinstance(value, dict):
+        if len(value) == 1 and isinstance(value.get("guid"), str):
+            yield value["guid"]
+            return
+        for item in value.values():
+            yield from _iter_channel_guids(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            yield from _iter_channel_guids(item)
 
 
 
@@ -203,18 +216,25 @@ class Dispatcher:
 
     def __init__(self, server: "Server", parent: Optional["Dispatcher"],
                  initializer: Optional[Dict] = None,
-                 guid: Optional[str] = None) -> None:
+                 guid: Optional[str] = None, *,
+                 optional_channels: Iterable[str] = ()) -> None:
         self.server = server
         self.parent = parent
         self.initializer = initializer or {}
         self.guid = guid or server.new_guid(self.TYPE)
         self.disposed = False
-        server.register(self)
-        # ⛔ Announced BEFORE anyone can name it. See the module docstring.
-        server.announce(self)
-        self.announced()
-        # And only then, as Playwright does: past the limit of its bucket the oldest are let go.
-        server.collect_stale(self._gc_bucket)
+        if isinstance(server, Server):
+            if server.create_object(self, optional_channels=optional_channels):
+                self.announced()
+                # And only then, as Playwright does: past the limit of its bucket the oldest are let go.
+                server.collect_stale(self._gc_bucket)
+        else:
+            server.register(self)
+            # ⛔ Announced BEFORE anyone can name it. See the module docstring.
+            server.announce(self)
+            self.announced()
+            # And only then, as Playwright does: past the limit of its bucket the oldest are let go.
+            server.collect_stale(self._gc_bucket)
 
     def announced(self) -> None:
         """The `__create__` has gone: where an object lets go of what only the
@@ -231,14 +251,37 @@ class Dispatcher:
         """How this object is referred to inside a result or an initializer."""
         return {"guid": self.guid}
 
+    def adopt(self, child: "Dispatcher") -> bool:
+        """Reparent `child` under this dispatcher and announce `__adopt__`."""
+        if isinstance(self.server, Server):
+            return self.server.adopt(self, child)
+        if self.disposed or child.disposed:
+            return False
+        child.parent = self
+        self.emit("__adopt__", {"guid": child.guid})
+        return True
+
     def emit(self, method: str, params: Optional[Dict] = None) -> None:
         """Fire a protocol event on this object. One that is already disposed says
         nothing: the client has dropped the guid, and naming it is an error there
         (Playwright's server ignores it too, outside its own tests)."""
+        if isinstance(self.server, Server):
+            self.server.emit_event(self, method, params)
+            return
         if self.disposed:
             return
         self.server.send_up({"guid": self.guid, "method": method,
                              "params": params or {}})
+
+    def emit_and_dispose(self, method: str, reason: Optional[str] = None) -> None:
+        """Atomically emit a final event on this object and dispose its subtree."""
+        if isinstance(self.server, Server):
+            self.server.dispose_object(self, reason, emit_before=method)
+            return
+        if self.disposed:
+            return
+        self.emit(method)
+        self.dispose(reason)
 
     def dispose(self, reason: Optional[str] = None) -> None:
         """Tell the client this object is gone, and forget its whole subtree.
@@ -258,6 +301,9 @@ class Dispatcher:
         beside - and why `test_a_long_session_does_not_accumulate_subscribers`
         now asserts on both registries rather than the noisy one.
         """
+        if isinstance(self.server, Server):
+            self.server.dispose_object(self, reason)
+            return
         if self.disposed:
             return
         self.disposed = True
@@ -327,7 +373,7 @@ class Server:
         self._buckets: Dict[str, Dict[str, None]] = {}
         self.gc_limits = gc_limits_from_env()
         self.gc_min_age = GC_MIN_AGE_S
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._transport: Any = None
         #: Guid "" is the Root the client creates on its own side. Nothing is
         #: registered for it here: it is only ever a PARENT.
@@ -396,8 +442,9 @@ class Server:
         self._transport = transport
 
     def send_up(self, message: Dict) -> None:
-        if self._transport is not None:
-            self._transport.emit_message(message)
+        with self._lock:
+            if self._transport is not None:
+                self._transport.emit_message(message)
 
     def new_guid(self, type_name: str) -> str:
         with self._lock:
@@ -417,15 +464,141 @@ class Server:
     #: in-flight calls, small enough to be free.
     DISPOSED_MEMORY = 4096
 
+    def _record_disposed_locked(self, guid: str) -> None:
+        self._disposed.pop(guid, None)
+        self._disposed[guid] = None
+        while len(self._disposed) > self.DISPOSED_MEMORY:
+            self._disposed.pop(next(iter(self._disposed)))
+
+    def _after_context_disposed(self) -> None:
+        """Hook run outside `_lock` after any BrowserContext leaves the registry."""
+
+    def create_object(self, obj: Dispatcher,
+                      optional_channels: Iterable[str] = ()) -> bool:
+        """Atomically validate parentage and channel references, register `obj`,
+        and emit `__create__` under `_lock`. When invalid, marks `obj` disposed
+        and runs `released()` outside `_lock` without sending `__create__`."""
+        with self._lock:
+            parent = obj.parent
+            valid = (parent is None
+                     or (not getattr(parent, "disposed", False)
+                         and parent.guid in self._objects))
+            init = dict(obj.initializer or {})
+            if valid and optional_channels:
+                for key in optional_channels:
+                    if key in init and any(
+                        g not in self._objects
+                        for g in _iter_channel_guids(init[key])
+                    ):
+                        init.pop(key, None)
+            if valid and any(
+                g not in self._objects for g in _iter_channel_guids(init)
+            ):
+                valid = False
+            if valid:
+                obj.initializer = init
+                self.register(obj)
+                self.announce(obj)
+                return True
+            obj.disposed = True
+            self._record_disposed_locked(obj.guid)
+        obj.released()
+        return False
+
+    def adopt(self, parent: Dispatcher, child: Dispatcher) -> bool:
+        """Atomically verify both objects are live, update parentage, and emit `__adopt__`."""
+        with self._lock:
+            if (parent.disposed or child.disposed
+                    or parent.guid not in self._objects
+                    or child.guid not in self._objects):
+                return False
+            child.parent = parent
+            self.send_up({"guid": parent.guid, "method": "__adopt__",
+                          "params": {"guid": child.guid}})
+            return True
+
+    def emit_event(self, obj: Dispatcher, method: str,
+                   params: Optional[Dict] = None) -> bool:
+        """Atomically emit an event only while `obj` and all channel guids in `params` are live."""
+        payload = params or {}
+        with self._lock:
+            if obj.disposed or obj.guid not in self._objects:
+                return False
+            for guid in _iter_channel_guids(payload):
+                if guid not in self._objects:
+                    return False
+            self.send_up({"guid": obj.guid, "method": method,
+                          "params": payload})
+            return True
+
+    def _collect_subtree_locked(self, root: Dispatcher) -> List[Tuple[int, Dispatcher]]:
+        members: List[Tuple[int, Dispatcher]] = [(0, root)]
+        for candidate in self._objects.values():
+            if candidate is root:
+                continue
+            walker = candidate.parent
+            seen = {id(candidate)}
+            depth = 1
+            while walker is not None and id(walker) not in seen:
+                if walker is root:
+                    members.append((depth, candidate))
+                    break
+                seen.add(id(walker))
+                walker = walker.parent
+                depth += 1
+        return members
+
+    def _remove_members_locked(self, members: List[Tuple[int, Dispatcher]]) -> None:
+        for _depth, member in members:
+            member.disposed = True
+            self._objects.pop(member.guid, None)
+            bucket = self._buckets.get(getattr(member, "_gc_bucket", None))
+            if bucket is not None:
+                bucket.pop(member.guid, None)
+            self._record_disposed_locked(member.guid)
+
+    def _release_members(self, members: List[Tuple[int, Dispatcher]]) -> None:
+        context_disposed = False
+        for _depth, member in sorted(members, key=lambda item: item[0], reverse=True):
+            if getattr(member, "TYPE", None) == "BrowserContext":
+                context_disposed = True
+            try:
+                member.released()
+            except Exception:
+                pass
+        if context_disposed:
+            try:
+                self._after_context_disposed()
+            except Exception:
+                pass
+
+    def dispose_object(self, obj: Dispatcher, reason: Optional[str] = None, *,
+                       emit_before: Optional[Any] = None) -> None:
+        """Atomically emit an optional final event and `__dispose__`, remove the
+        entire cycle-safe subtree from the registry, and invoke `released()`
+        outside `_lock` in descending depth order (children before parent)."""
+        with self._lock:
+            if obj.disposed or obj.guid not in self._objects:
+                return
+            members = self._collect_subtree_locked(obj)
+            if emit_before is not None:
+                if isinstance(emit_before, tuple):
+                    obj.emit(emit_before[0], emit_before[1])
+                else:
+                    obj.emit(emit_before)
+            params = {"reason": reason} if reason else {}
+            self.send_up({"guid": obj.guid, "method": "__dispose__",
+                          "params": params})
+            self._remove_members_locked(members)
+        self._release_members(members)
+
     def unregister(self, obj: Dispatcher) -> None:
         with self._lock:
             self._objects.pop(obj.guid, None)
             members = self._buckets.get(getattr(obj, "_gc_bucket", None))
             if members is not None:
                 members.pop(obj.guid, None)
-            self._disposed[obj.guid] = None
-            while len(self._disposed) > self.DISPOSED_MEMORY:
-                self._disposed.pop(next(iter(self._disposed)))
+            self._record_disposed_locked(obj.guid)
 
     def descendants_of(self, obj: Dispatcher) -> list:
         """Everything registered whose parent chain reaches `obj`.
@@ -437,18 +610,17 @@ class Server:
         registry, which this cascade is what keeps small.
         """
         with self._lock:
-            everything = list(self._objects.values())
-        out = []
-        for candidate in everything:
-            walker = candidate.parent
-            seen = set()
-            while walker is not None and id(walker) not in seen:
-                if walker is obj:
-                    out.append(candidate)
-                    break
-                seen.add(id(walker))
-                walker = walker.parent
-        return out
+            out = []
+            for candidate in self._objects.values():
+                walker = candidate.parent
+                seen = {id(candidate)}
+                while walker is not None and id(walker) not in seen:
+                    if walker is obj:
+                        out.append(candidate)
+                        break
+                    seen.add(id(walker))
+                    walker = walker.parent
+            return out
 
     def gc_limit(self, bucket: str) -> int:
         return self.gc_limits.get(bucket, self.gc_limits["default"])
@@ -474,38 +646,84 @@ class Server:
                 victims.append(obj)
         self.dispose_many(victims, "gc")
 
-    def dispose_many(self, victims: list, reason: Optional[str]) -> None:
+    def dispose_many(self, victims: list, reason: Optional[str] = None) -> None:
         """Dispose objects and their subtrees with ONE walk of the registry (a walk per
         object would be quadratic in a bucket of thousands). A victim under another victim
         is dropped by the cascade and says nothing of its own: the client would have no
         guid for it."""
-        ids = {id(v) for v in victims}
-        params = {"reason": reason} if reason else {}
-        for victim in victims:
-            walker, covered = victim.parent, False
-            while walker is not None:
-                if id(walker) in ids:
-                    covered = True
-                    break
-                walker = walker.parent
-            if covered or victim.disposed:
-                continue
-            victim.disposed = True
-            self.send_up({"guid": victim.guid, "method": "__dispose__", "params": params})
-            self.unregister(victim)
-            victim.released()
         with self._lock:
-            everything = list(self._objects.values())
-        for candidate in everything:
-            walker, seen = candidate.parent, set()
-            while walker is not None and id(walker) not in seen:
-                if id(walker) in ids:
-                    candidate.disposed = True
-                    self.unregister(candidate)
-                    candidate.released()
-                    break
-                seen.add(id(walker))
-                walker = walker.parent
+            live_victims: List[Dispatcher] = []
+            seen_victim_ids = set()
+            for victim in victims:
+                if victim is None or id(victim) in seen_victim_ids:
+                    continue
+                if victim.disposed or victim.guid not in self._objects:
+                    continue
+                seen_victim_ids.add(id(victim))
+                live_victims.append(victim)
+            if not live_victims:
+                return
+            top_victims: List[Dispatcher] = []
+            top_ids = set()
+            for victim in live_victims:
+                walker = victim.parent
+                visited = {id(victim)}
+                covered = False
+                while walker is not None and id(walker) not in visited:
+                    if id(walker) in seen_victim_ids:
+                        covered = True
+                        break
+                    visited.add(id(walker))
+                    walker = walker.parent
+                if not covered:
+                    top_victims.append(victim)
+                    top_ids.add(id(victim))
+            members: List[Tuple[int, Dispatcher]] = [(0, v) for v in top_victims]
+            collected_ids = set(top_ids)
+            for candidate in self._objects.values():
+                if id(candidate) in collected_ids:
+                    continue
+                walker = candidate.parent
+                visited = {id(candidate)}
+                depth = 1
+                while walker is not None and id(walker) not in visited:
+                    if id(walker) in top_ids:
+                        members.append((depth, candidate))
+                        collected_ids.add(id(candidate))
+                        break
+                    visited.add(id(walker))
+                    walker = walker.parent
+                    depth += 1
+            for victim in live_victims:
+                if id(victim) not in collected_ids:
+                    top_victims.append(victim)
+                    members.append((0, victim))
+                    collected_ids.add(id(victim))
+            params = {"reason": reason} if reason else {}
+            for victim in top_victims:
+                self.send_up({"guid": victim.guid, "method": "__dispose__",
+                              "params": params})
+            self._remove_members_locked(members)
+        self._release_members(members)
+
+    def commit_reply(
+        self,
+        result: Any,
+        emit_ok: Callable[[Any], None],
+        emit_error: Callable[[BaseException], None],
+        *,
+        allow_unregistered_guids: Iterable[str] = (),
+    ) -> None:
+        """Atomically verify all returned channel guids are live before enqueueing the RPC reply."""
+        allowed = set(allow_unregistered_guids) if allow_unregistered_guids else ()
+        with self._lock:
+            if result is not None:
+                for guid in _iter_channel_guids(result):
+                    if guid not in self._objects and guid not in allowed:
+                        emit_error(TargetClosedError(
+                            "Target page, context or browser has been closed"))
+                        return
+            emit_ok(result)
 
     def announce(self, obj: Dispatcher) -> None:
         """Emit `__create__` for a new object, parented where the client can
@@ -581,11 +799,16 @@ class Server:
         guid = message.get("guid")
         method = message.get("method")
         params = message.get("params") or {}
+        if method == "__abort__":
+            return {}
         if guid == self.root_guid:
             return self.handle_root(method, params)
         with self._lock:
             obj = self._objects.get(guid)
+            gone = guid in self._disposed if obj is None else False
         if obj is None:
+            if method == "__waitInfo__":
+                return {}
             # ⛔ THE PERIMETER IS CHECKED FIRST, and this is the case the
             # refusal layer exists for. An out-of-perimeter call lands on a
             # guid that was never created, so without this the answer is `no
@@ -594,14 +817,14 @@ class Server:
             outside = perimeter.refusal(method)
             if outside:
                 raise ProtocolException(outside)
-            with self._lock:
-                gone = guid in self._disposed
             if gone:
                 raise TargetClosedError(
                     "Target page, context or browser has been closed")
             raise ProtocolException(
                 "no object %r to answer %r: it was never created"
                 % (guid, method))
+        if method == "__waitInfo__":
+            return {}
         metadata = message.get("metadata") or {}
         # ⛔ THE VERSIONS OF THE PROTOCOL ARE FOLDED HERE, once, before any
         # operation reads a parameter: see `variants.py`. A refusal of a

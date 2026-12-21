@@ -39,8 +39,8 @@ from invisible_core.juggler.connection import EventListeners
 from invisible_playwright._juggler.server import (
     BrowserContextDispatcher, BrowserDispatcher, Server,
 )
-from invisible_playwright._pw._impl._browser import Browser
-from invisible_playwright._pw._impl._browser_context import (
+from invisible_playwright._pw._impl.browser import Browser
+from invisible_playwright._pw._impl.browser_context import (
     BrowserContext, page_number_for_call,
 )
 from _browser_census import closes_with_the_test
@@ -51,8 +51,7 @@ from _browser_census import closes_with_the_test
 def _impl_browser():
     browser = object.__new__(Browser)
     browser._page_numbers = itertools.count()
-    browser._connection = SimpleNamespace(
-        wrap_api_call=lambda cb, title=None: cb())
+    browser._wrap_api_call = lambda cb, options=None: cb(None)
     return browser
 
 
@@ -69,7 +68,7 @@ def test_browser_new_page_numbers_by_call_when_the_engine_answers_backwards():
         def __init__(self, call):
             self.call = call
 
-        async def _new_page(self, number):
+        async def _new_page(self, number, background=None):
             reached.append(self.call)
             return SimpleNamespace(call=self.call, number=number)
 
@@ -103,11 +102,11 @@ def test_context_new_page_sends_the_number_with_the_request():
     context._browser = browser
     sent = []
 
-    async def send(method, timeout, params=None):
-        sent.append((method, params))
-        return SimpleNamespace(_object="page %d" % len(sent))
+    async def newPage(background=None, pageNumber=None, timeout=0):
+        sent.append(("newPage", {"pageNumber": pageNumber}))
+        return {"page": SimpleNamespace(_object="page %d" % len(sent))}
 
-    context._channel = SimpleNamespace(send=send)
+    context._channel = SimpleNamespace(newPage=newPage)
 
     async def drive():
         return [await context.new_page(), await context.new_page()]

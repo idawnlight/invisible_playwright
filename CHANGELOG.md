@@ -4,6 +4,27 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.65.0] - 2026-12-21
+
+### Changed
+- **Upgraded bundled Playwright Python client from `1.61.0` to `1.66.1`**:
+  - Re-vendored `_pw/` from upstream `playwright==1.66.1` (dropped `pyee` dependency, preserved zero Node.js driver / no `PipeTransport`, re-applied fork patches, and declared fork wire extensions in `validator.py` / `protocol_channels.py` / `_protocol.py`).
+  - Verified full unit and dual-engine E2E suites with `PW_CHECK_PROTOCOL=1` (0 protocol violations).
+- **Upgraded sealed engines**:
+  - Firefox `162.0.1` (`firefox-162.0.1-r2`, paired with `invisible_core==162.89.0`, Playwright compatibility range `1.55.0..1.66.1`, BuildID `20261221060000`, source `bd4987766c14`).
+  - Chromium Linux Stable `159.0.8154.112` (`chromium-159.0.8154.112-r1`, source `320e043c2711`, V8 `ac27cdef9f6b`).
+
+### Fixed
+- **Dual-engine concurrency, disposal, and disposed-GUID race hardening (`_juggler/dispatcher.py`, `server.py`, `transport.py`, `remote.py`, `_cdp/bridge.py`)**:
+  - Serialized object registry mutations, `__create__`, `__adopt__`, events, `__dispose__`, and RPC reply commits under a single leaf `Server._lock`, preventing disposed channel GUIDs from leaking to clients (`KeyError` / `AttributeError` / `Cannot find object`) and translating closed targets consistently to `TargetClosedError`.
+  - Hardened `BrowserContext.close()` racing `new_page()`, spontaneous popups, paused routes, downloads, and CDP target attachment (preventing default-context fallback and debugger stalls on disposed contexts).
+- **Firefox `162.0.1-r2` engine stability, startup ordering, and proxy/DoH fixes**:
+  - Staged `ScriptPreloader` written-cache adoption off-thread, committed repointing strictly on the main thread, and extended adopted `AutoMemMap` lifetime past `gComponentManager->Shutdown()`.
+  - Fixed `Browser.newPage` first-window races with `FirstStartup` / `SessionStore` / Nimbus `ExperimentAPI`, and automatically cleaned up chrome-injected extra startup tabs (`SessionStore` / `CaptivePortal` / first-run policy) instead of failing with `Unexpected number of tabs in the new window`.
+  - Disabled `mDefaultTRRConnectionInfo` caching while stealth proxy contexts are active (closing direct DoH leak and stale proxy cache), honored per-request `TRR_ONLY_MODE` timeout, prevented proxied OCSP/DoH deadlock, isolated host `NCS::GetDNS_HTTPS()` state from proxied contexts, skipped HTTP(S) proxy speculative CONNECT, accepted `kProxyType_SOCKS5`, and aligned Happy Eyeballs `Alt-Svc` proxy HashKeys and `disableIPv6`.
+- **Proxy-error / MITM / persistent-profile startup fixes (`_session.py`, `_juggler/server.py`, `invisible_core/_geo.py`)**:
+  - Passed `survive_hard_kill=True` for managed profiles (`browser.sessionstore.resume_from_crash=False`) and forwarded `timezoneId`, `locale`, and `ignoreHTTPSErrors` from `launch_persistent_context` into `session_for_launch` / `prepare_session_geo` (supporting explicit MITM opt-in via `verify=False` and skipping dead-proxy stalls when timezone and locale are explicit while keeping strict fail-closed defaults).
+
 ## [0.64.0] - 2026-12-16
 
 ### Changed

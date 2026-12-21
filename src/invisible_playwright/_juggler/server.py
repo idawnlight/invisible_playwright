@@ -70,7 +70,7 @@ from invisible_core.juggler.lifecycle import Lifecycle
 # `user.js` writer are the core's since 0.30.0, and their tests are there.)
 from ._arguments import Argument, refuse_handles
 from ._marshal import (_js_number, _as_script, _button, _caller_timeout,
-                       _console_text,
+                       _console_text, _error_location,
                        _deserialize, _guid_of,
                        _headers_array, _js_string, _location,
                        _resource_type, _serialize)
@@ -317,7 +317,10 @@ def session_udp_exit(prefs: Dict) -> Optional[str]:
     return value if value in UDP_EXIT_VALUES else None
 
 
-def session_for_launch(prefs: Dict, executable: str, proxy: Optional[Dict] = None) -> tuple:
+def session_for_launch(prefs: Dict, executable: str, proxy: Optional[Dict] = None,
+                       timezone: str = "",
+                       locale: Any = "auto",
+                       ignore_https_errors: bool = False) -> tuple:
     """What a launch writes into its profile and adds to its environment: always a
     composed session. Returns (prefs, session_env).
 
@@ -348,8 +351,15 @@ def session_for_launch(prefs: Dict, executable: str, proxy: Optional[Dict] = Non
     """
     if COMPOSED_PREF in prefs:
         return dict(prefs), {}
-    from invisible_playwright._session import default_session
-    session_prefs, session_env = default_session(executable, proxy)
+    from invisible_playwright._session import _is_explicit_tag, default_session
+    extra: Dict[str, Any] = {}
+    if timezone:
+        extra["timezone"] = timezone
+    if _is_explicit_tag(locale):
+        extra["locale"] = locale
+    if ignore_https_errors:
+        extra["ignore_https_errors"] = True
+    session_prefs, session_env = default_session(executable, proxy, **extra)
     # The verdict of the UDP measurement is the one `default_session` made, never one the caller wrote.
     return dict(session_prefs, **{k: v for k, v in prefs.items() if k != UDP_EXIT_PREF}), dict(session_env)
 
@@ -450,7 +460,8 @@ def _streamed_file(server: "JugglerServer", channel: Any, context: Any, where: s
     guid = channel.get("guid") if isinstance(channel, dict) else None
     if not isinstance(guid, str):
         raise ProtocolException("%s: expected guid for WritableStream" % where)
-    stream = server._objects.get(guid)
+    with server._lock:
+        stream = server._objects.get(guid)
     if stream is None or (isinstance(stream, WritableStreamDispatcher) and (context is None or stream.parent is not context)):
         raise ProtocolException("%s: no object with guid %s" % (where, guid))
     if not isinstance(stream, WritableStreamDispatcher):
@@ -2471,12 +2482,13 @@ class FrameDispatcher(Dispatcher):
         """
         selector = params.get("selector")
         if selector:
-            return self._read(params, "ariaSnapshot",
-                              {"mode": params.get("mode") or "raw"})
+            return {"snapshot": self._read(
+                params, "ariaSnapshot",
+                {"mode": params.get("mode") or "raw"})["value"] or ""}
         return {"snapshot": self.injected.call(
             self.frame_id,
             "(injected, o) => injected.ariaSnapshot(document.documentElement, o)",
-            {"mode": params.get("mode") or "raw"})}
+            {"mode": params.get("mode") or "raw"}) or ""}
 
     def op_drop(self, params: Dict) -> Any:
         """⛔ REFUSED, and the reason is the protocol rather than the effort.
@@ -2521,7 +2533,11 @@ class FrameDispatcher(Dispatcher):
     def op_resolve_selector(self, params: Dict) -> Any:
         """The frame and selector a locator finally points at."""
         frame_id, selector = self.enter_frames(params.get("selector") or "")
-        return {"frame": self.page.frame_for(frame_id).channel, "selector": selector}
+        return {
+            "frame": self.page.frame_for(frame_id).channel,
+            "selector": selector,
+            "resolvedSelector": selector,
+        }
 
     def op_wait_for_element_state(self, params: Dict) -> Any:
         frame_id, selector = self.enter_frames(params["selector"])
@@ -2879,7 +2895,8 @@ class RequestDispatcher(Dispatcher):
             self.page.lifecycle.went_to(self.navigation_id, url)
 
     def op_response(self, params: Dict) -> Any:
-        return {"response": self.response.channel if self.response else None}
+        resp = self.response
+        return {"response": resp.channel if (resp is not None and not resp.disposed) else None}
 
     def op_raw_request_headers(self, params: Dict) -> Any:
         return {"headers": self.raw_headers}
@@ -2909,7 +2926,7 @@ class ResponseDispatcher(Dispatcher):
         self._headers = _pack_headers(_headers_array(params.get("headers")))
         self.protocol_version = params.get("protocolVersion") or ""
         self._remote = (sys.intern(params.get("remoteIPAddress") or ""),
-                        params.get("remotePort") or 0)
+                        int(params.get("remotePort") or 0))
         # The certificate the engine read off the channel, or None for a
         # response that did not come over TLS.
         self.security_details = _shared_details(params.get("securityDetails"))
@@ -2921,7 +2938,7 @@ class ResponseDispatcher(Dispatcher):
         # thought about. Matching the driver costs one word.
         super().__init__(server, request, {
             "url": request.url,
-            "status": params.get("status") or 0,
+            "status": int(params.get("status") or 0),
             "statusText": params.get("statusText") or "",
             "headers": _unpack_headers(self._headers),
             "request": request.channel,
@@ -2952,6 +2969,9 @@ class ResponseDispatcher(Dispatcher):
     def released(self) -> None:
         self._headers = ()
         self.security_details = None
+        req = getattr(self, "request", None)
+        if req is not None and getattr(req, "response", None) is self:
+            req.response = None
 
     def op_body(self, params: Dict) -> Any:
         """The response body, base64, straight from the engine.
@@ -3258,7 +3278,7 @@ def _viewport_as_told(viewport: Optional[Dict[str, Any]]) -> Optional[Dict[str, 
     """The size the client is told: the width and the height, never the mark."""
     if not viewport:
         return None
-    return {"width": viewport["width"], "height": viewport["height"]}
+    return {"width": int(viewport["width"]), "height": int(viewport["height"])}
 
 
 def _target_is_gone(error: BaseException) -> bool:
@@ -3382,6 +3402,9 @@ class PageDispatcher(Dispatcher):
     }
 
     _crashed = False
+    _is_popup = False
+    _resources_released = False
+    _screencast_seq = 0
 
     def __init__(self, server, context: "BrowserContextDispatcher",
                  session: str, target_id: str, number: int,
@@ -3415,6 +3438,8 @@ class PageDispatcher(Dispatcher):
         # and an event whose handling ends the page closes it from inside.
         self._close_lock = threading.RLock()
         self._announced_closed = False
+        self._resources_released = False
+        self._is_popup = opener is not None
         self._crashed = False
         # The id Juggler gave the running screencast, or None. One per page,
         # because the engine holds one capture sink per window.
@@ -3429,6 +3454,7 @@ class PageDispatcher(Dispatcher):
         self._screencast_lock = threading.Lock()
         self._screencast_starting = False
         self._screencast_early: Optional[Dict] = None
+        self._screencast_seq = 0
         conn = context.browser.conn
         # ⛔ THIS PAGE'S OWN EVENTS ARE HELD FROM HERE, not dropped. A page the
         # SITE opened has usually sent its document request, and often had the
@@ -3519,6 +3545,7 @@ class PageDispatcher(Dispatcher):
     def _build(self, server, context: "BrowserContextDispatcher",
                session: str, conn, opener: Optional["PageDispatcher"]) -> None:
         """The rest of the construction, under `__init__`'s cleanup."""
+        self._is_popup = opener is not None
         # ⛔ A TARGET THAT GOES AWAY WHILE ITS PAGE IS BEING INITIALIZED (a download's empty tab, closed by the engine within milliseconds)
         # makes the engine answer "cannot find session" to the command. That is the detach-before-ready case again, caught a step later:
         # the page is still built, flagged gone, and announced and closed as Playwright's is - not discarded with a warning.
@@ -3613,9 +3640,23 @@ class PageDispatcher(Dispatcher):
             # without it is tracked but orphaned: present in `context.pages`
             # while its opener never fires `popup` and `opener()` is None.
             initializer["opener"] = opener.channel
-        super().__init__(server, context, initializer)
-        self.emit("__adopt__", {"guid": self.frame.guid})
-        self.frame.parent = self
+        super().__init__(server, context, initializer,
+                         optional_channels=("opener",))
+        if self.disposed:
+            try:
+                self.frame.dispose()
+            except Exception:
+                pass
+            raise juggler.TargetClosedError(
+                "Target page, context or browser has been closed")
+        if not self.adopt(self.frame):
+            try:
+                self.frame.dispose()
+            except Exception:
+                pass
+            self.dispose()
+            raise juggler.TargetClosedError(
+                "Target page, context or browser has been closed")
         # ⛔ AFTER the Page exists: an event that fires during construction
         # would name a guid the client has not been told about yet.
         self._install_events()
@@ -3663,7 +3704,7 @@ class PageDispatcher(Dispatcher):
         # has sent `close` and `__dispose__` for its guid, and a `page` event that names it makes the client throw. The close's lock first,
         # as in `_deliver`: the close is either over (nothing is announced) or waits for the announcement (and follows it).
         with self._close_lock, self._announce_lock:
-            if self._announced_closed:
+            if self._announced_closed or self.disposed or context.is_closing_or_closed:
                 self._announced = True
                 self._said_before_announcement = []
                 return
@@ -3678,7 +3719,7 @@ class PageDispatcher(Dispatcher):
 
     def settle_events(self) -> None:
         """Return once every event the engine sent before this call has been handled: its reply comes after them, on one stream."""
-        if "opener" in self.initializer:
+        if self._is_popup:
             # Under Fission, a popup's `Page.ready` leaves on the `'page'` actor channel while `Page.navigationCommitted`
             # follows `frameDocumentInserted` on the `'frames'` channel a few milliseconds later; `Browser.getInfo` only
             # round-trips the parent process, so give an in-flight main-frame commit a brief window to land first.
@@ -3803,7 +3844,7 @@ class PageDispatcher(Dispatcher):
             # ⛔ NOT ON A PAGE THAT CLOSED IN THE MEANTIME. The close detaches the lifecycle (no hook) and tells the client the page is gone
             # (`__dispose__`); the flag is set under the close's lock before it waits for this one. A hook put back now, and a frame
             # made under a page the client has dropped, is a `__create__` under a parent that no longer exists.
-            if self._announced_closed:
+            if self._announced_closed or self.disposed:
                 return
             self.lifecycle.announce = self._on_lifecycle
             self._reconcile_frames()
@@ -3826,7 +3867,7 @@ class PageDispatcher(Dispatcher):
         """Say to the client what the lifecycle heard between the snapshot of the initializer and the hook: the frames born or gone, the
         document a frame committed, the load states it reached. Under the lifecycle's lock."""
         lifecycle = self.lifecycle
-        if self._announced_closed:
+        if self._announced_closed or self.disposed:
             return
         for frame_id in list(self._frames):
             if frame_id not in lifecycle.frames:
@@ -3838,13 +3879,17 @@ class PageDispatcher(Dispatcher):
         for frame_id in sorted(lifecycle.frames, key=lifecycle._depth):
             if frame_id == self.frame.frame_id:
                 continue
+            if self._announced_closed or self.disposed:
+                return
             child = self.frame_for(frame_id)
+            if getattr(child, "disposed", False):
+                continue
             if frame_id not in self._told_attached:
                 self._told_attached.add(frame_id)
                 self.emit("frameAttached", {"frame": child.channel})
         for frame_id, known in list(lifecycle.frames.items()):
             frame = self.frame if frame_id == self.frame.frame_id else self._frames.get(frame_id)
-            if frame is not None:
+            if frame is not None and not getattr(frame, "disposed", False):
                 self._reconcile_frame(frame, known)
 
     def _reconcile_frame(self, frame: "FrameDispatcher", known: Any) -> None:
@@ -3870,6 +3915,8 @@ class PageDispatcher(Dispatcher):
     def _on_lifecycle(self, what: str, frame_id: str,
                       url: Optional[str] = None, *, name: str = "",
                       navigation: Optional[str] = None) -> None:
+        if self._announced_closed or self.disposed:
+            return
         # ⛔ THE CLIENT'S FRAMES COME FROM HERE ALONE. The lifecycle owns the
         # frame tree: it says a frame is born when its id is new, and gone when
         # it detaches or its parent's new document replaces it. Until 0.34.1
@@ -3889,11 +3936,21 @@ class PageDispatcher(Dispatcher):
             # Never the main frame: the lifecycle announces an id it sees for
             # the first time, and this page is built after its main frame was
             # seen (`wait_for_main_frame`); the initializer carries it.
-            child = self.frame_for(frame_id)
+            try:
+                child = self.frame_for(frame_id)
+            except juggler.TargetClosedError:
+                return
+            if getattr(child, "disposed", False):
+                return
             self._told_attached.add(frame_id)
             self.emit("frameAttached", {"frame": child.channel})
             return
-        child = self.frame_for(frame_id)
+        try:
+            child = self.frame_for(frame_id)
+        except juggler.TargetClosedError:
+            return
+        if getattr(child, "disposed", False):
+            return
         if what == "networkidle":
             child.emit("loadstate", {"add": "networkidle"})
         elif what == "sameDocument":
@@ -3987,7 +4044,7 @@ class PageDispatcher(Dispatcher):
         gone.
         """
         with self._close_lock:
-            if self._announced_closed:
+            if self._announced_closed or self.disposed:
                 return
             self._on_juggler_event(method, params)
 
@@ -4052,11 +4109,15 @@ class PageDispatcher(Dispatcher):
         # The id is the one the frame was accepted under, read once: a stop
         # between the check and the ack must not turn the ack into one for
         # "None".
+        with self._screencast_lock:
+            self._screencast_seq = getattr(self, "_screencast_seq", 0) + 1
+            seq = self._screencast_seq
         self.emit("screencastFrame", {
             "data": params.get("data") or "",
-            "timestamp": params.get("timestamp") or 0,
-            "viewportWidth": params.get("deviceWidth") or 0,
-            "viewportHeight": params.get("deviceHeight") or 0,
+            "timestamp": float(params.get("timestamp") or 0),
+            "viewportWidth": int(params.get("deviceWidth") or 0),
+            "viewportHeight": int(params.get("deviceHeight") or 0),
+            "frameId": int(seq),
         })
         self.conn.post("Page.screencastFrameAck",
                        {"screencastId": screencast_id},
@@ -4085,6 +4146,7 @@ class PageDispatcher(Dispatcher):
                 "text": _console_text(params.get("args") or []),
                 "args": [],
                 "location": _location(params.get("location")),
+                "timestamp": time.time() * 1000.0,
             }
             self._remember(self._console_log, entry)
             self.context.emit("console", entry)
@@ -4097,7 +4159,7 @@ class PageDispatcher(Dispatcher):
                     "message": params.get("message") or "",
                     "stack": params.get("stack") or "",
                 }},
-                "location": _location(params.get("location")),
+                "location": _error_location(params.get("location")),
             }
             self._remember(self._error_log, failure)
             self.context.emit("pageError", failure)
@@ -4116,7 +4178,8 @@ class PageDispatcher(Dispatcher):
                                       params.get("type") or "alert",
                                       params.get("message") or "",
                                       params.get("defaultValue") or "")
-            self.context.emit("dialog", {"dialog": dialog.channel})
+            if not dialog.disposed:
+                self.context.emit("dialog", {"dialog": dialog.channel})
         elif method == "Page.fileChooserOpened":
             # ⛔ OFF THIS THREAD, and it is a deadlock rather than a slowdown.
             # `_on_juggler_event` runs INSIDE the connection's read loop, and
@@ -4173,6 +4236,10 @@ class PageDispatcher(Dispatcher):
             pass
         elif method == "Network.requestWillBeSent":
             request = RequestDispatcher(self.server, self, params)
+            if request.disposed:
+                if params.get("isIntercepted"):
+                    self._let_through(params.get("requestId"))
+                return
             self._requests[params.get("requestId")] = request
             self._remember(self._request_log, request)
             if request.navigation_id:
@@ -4186,19 +4253,22 @@ class PageDispatcher(Dispatcher):
             # A request the registry already collected (`GC_LIMITS`) is not named again.
             if request is not None and not request.disposed:
                 response = ResponseDispatcher(self.server, request, params)
-                request.response = response
-                self.context.emit("response", {"response": response.channel,
-                                               "page": self.channel})
+                if not response.disposed:
+                    request.response = response
+                    self.context.emit("response", {"response": response.channel,
+                                                   "page": self.channel})
         elif method == "Network.requestFinished":
             request = self._requests.pop(params.get("requestId"), None)
             if request is not None and not request.disposed:
-                if request.response is not None:
-                    request.response.protocol_version = (
+                resp = request.response
+                if resp is not None and resp.disposed:
+                    resp = None
+                if resp is not None:
+                    resp.protocol_version = (
                         params.get("protocolVersion") or "")
                 self.context.emit("requestFinished", {
                     "request": request.channel,
-                    "response": request.response.channel
-                               if request.response else None,
+                    "response": resp.channel if resp is not None else None,
                     "responseEndTiming": params.get("responseEndTime") or 0,
                     "page": self.channel,
                 })
@@ -4258,7 +4328,9 @@ class PageDispatcher(Dispatcher):
     def navigation_document(self, navigation_id: Optional[str]) -> Dict:
         """The request field is optional, not nullable in Playwright's protocol."""
         request = self._navigation_requests.get(navigation_id)
-        return {"request": request.channel} if request is not None else {}
+        if request is not None and not request.disposed:
+            return {"request": request.channel}
+        return {}
 
     def navigation_response(self, navigation_id: Optional[str]) -> Any:
         """The Response CHANNEL for a finished navigation, or None.
@@ -4279,9 +4351,12 @@ class PageDispatcher(Dispatcher):
         place deciding a question this line already decides.
         """
         request = self._navigation_requests.get(navigation_id)
-        if request is None or request.response is None:
+        if request is None or request.disposed:
             return None
-        return request.response.channel
+        resp = request.response
+        if resp is None or resp.disposed:
+            return None
+        return resp.channel
 
     def _announce_file_chooser(self, params: Dict) -> None:
         """Build the handle the client expects and emit `fileChooser`.
@@ -4302,6 +4377,8 @@ class PageDispatcher(Dispatcher):
                 conn.handler_errors.append("fileChooser: %s" % why)
 
         try:
+            if getattr(self, "_announced_closed", False) or getattr(self, "disposed", False):
+                return
             element = params.get("element") or {}
             object_id = element.get("objectId")
             context_id = params.get("executionContextId")
@@ -4319,17 +4396,32 @@ class PageDispatcher(Dispatcher):
                 return
             adopted = self.injected.adopt(frame_id, object_id)
             if not adopted:
+                if getattr(self, "_announced_closed", False) or getattr(self, "disposed", False):
+                    return
                 dropped("the input %s could not be adopted into frame %s" % (object_id, frame_id))
                 return
-            frame = self.frame_for(frame_id)
-            handle = ElementHandleDispatcher(self.server, frame, adopted,
-                                             "JSHandle@node")
             multiple = bool(self.injected.call(
                 frame_id, "(injected, el) => !!el.multiple",
                 {"objectId": adopted}))
-            self.emit("fileChooser", {"element": handle.channel,
-                                      "isMultiple": multiple})
+            close_lock = getattr(self, "_close_lock", None)
+            cm = close_lock if close_lock is not None else contextlib.nullcontext()
+            with cm:
+                if getattr(self, "_announced_closed", False) or getattr(self, "disposed", False):
+                    return
+                frame = self.frame_for(frame_id)
+                if getattr(frame, "disposed", False):
+                    return
+                handle = ElementHandleDispatcher(self.server, frame, adopted,
+                                                 "JSHandle@node")
+                if getattr(handle, "disposed", False):
+                    return
+                self.emit("fileChooser", {"element": handle.channel,
+                                          "isMultiple": multiple})
         except Exception as failure:
+            if (getattr(self, "_announced_closed", False)
+                    or getattr(self, "disposed", False)
+                    or _target_is_gone(failure)):
+                return
             dropped(str(failure))
 
     def frame_for(self, frame_id: str) -> "FrameDispatcher":
@@ -4351,6 +4443,9 @@ class PageDispatcher(Dispatcher):
             existing = self._frames.get(frame_id)
             if existing is not None and not existing.disposed:
                 return existing
+            if self._announced_closed or self.disposed:
+                raise juggler.TargetClosedError(
+                    "Target page, context or browser has been closed")
             frame = self.lifecycle.frame(frame_id)
             parent_id = getattr(frame, "parent", None)
             made = FrameDispatcher(
@@ -4359,7 +4454,8 @@ class PageDispatcher(Dispatcher):
                 parent_frame=self.frame_for(parent_id) if parent_id else None,
                 load_states=sorted(getattr(frame, "states", []) or []) or ["commit"],
                 told_commit=self._last_commit(frame))
-            self._frames[frame_id] = made
+            if not made.disposed:
+                self._frames[frame_id] = made
             return made
 
     def op_set_interception(self, params: Dict) -> Any:
@@ -4397,6 +4493,9 @@ class PageDispatcher(Dispatcher):
             self._let_through(request.request_id)
             return
         route = RouteDispatcher(self.server, request)
+        if route.disposed:
+            self._let_through(request.request_id)
+            return
         owner.emit("route", {"route": route.channel, "page": self.channel})
 
     def _let_through(self, request_id: str) -> None:
@@ -4857,7 +4956,7 @@ class PageDispatcher(Dispatcher):
         return {"messages": list(self._console_log)}
 
     def op_page_errors(self, params: Dict) -> Any:
-        return {"errors": list(self._error_log)}
+        return {"errors": [entry["error"] for entry in list(self._error_log)]}
 
     def op_clear_console_messages(self, params: Dict) -> Any:
         self._console_log.clear()
@@ -4976,7 +5075,7 @@ class PageDispatcher(Dispatcher):
         return None
 
     def op_requests(self, params: Dict) -> Any:
-        return {"requests": [r.channel for r in self._request_log]}
+        return {"requests": [r.channel for r in list(self._request_log) if not r.disposed]}
 
     # ── expose_binding / expose_function ────────────────────────────────────
     def op_expose_binding(self, params: Dict) -> Any:
@@ -5019,15 +5118,22 @@ class PageDispatcher(Dispatcher):
         self.context.browser.thread_starter.start(target=self._binding_loop)
 
     def _binding_loop(self) -> None:
+        idle_deadline = time.monotonic() + 30.0
         while True:
-            try:
-                context_id, call = self._binding_jobs.get(timeout=30.0)
-            except queue.Empty:
+            if self._announced_closed or self.disposed:
                 with self._binding_lock:
-                    if self._binding_jobs.empty():
-                        self._binding_running = False
-                        return
+                    self._binding_running = False
+                return
+            try:
+                context_id, call = self._binding_jobs.get(timeout=0.5)
+            except queue.Empty:
+                if self._announced_closed or self.disposed or time.monotonic() >= idle_deadline:
+                    with self._binding_lock:
+                        if self._announced_closed or self.disposed or self._binding_jobs.empty():
+                            self._binding_running = False
+                            return
                 continue
+            idle_deadline = time.monotonic() + 30.0
             try:
                 self._announce_binding(context_id, *call)
             except Exception:
@@ -5041,20 +5147,31 @@ class PageDispatcher(Dispatcher):
         runs before the lifecycle has told the client the document committed, and the call would name a frame whose
         `url` is still the empty one. The address is asked of the document that called, and the call waits (a second
         at most) until the client has been told that same address."""
+        if self._announced_closed or self.disposed:
+            return
         injected = self.injected
         native = self._exposed.get(name) or self.context._exposed.get(name)
         if native is None:
             return          # nothing exposed under this name here: the page's promise cannot be answered, and was not offered
         frame = self.frame_for(injected.frame_of_context(context_id) or self.frame.frame_id)
+        if frame.disposed:
+            return
         try:
             href = injected.call_raw(context_id, "() => location.href", [], by_value=True, timeout=5.0).get("value")
         except Exception:
             href = None
         end = time.monotonic() + 1.0
         while href and frame.committed_url != href and time.monotonic() < end:
+            if self._announced_closed or self.disposed or frame.disposed:
+                return
             time.sleep(0.005)
-        binding = BindingCallDispatcher(self.server, self, frame, context_id, native, name, seq, args)
-        self.emit("bindingCall", {"binding": binding.channel})
+        with self._close_lock:
+            if self._announced_closed or self.disposed or frame.disposed:
+                return
+            binding = BindingCallDispatcher(self.server, self, frame, context_id, native, name, seq, args)
+            if binding.disposed:
+                return
+            self.emit("bindingCall", {"binding": binding.channel})
 
     def op_bring_to_front(self, params: Dict) -> Any:
         self.send("Page.bringToFront", {})
@@ -5227,16 +5344,31 @@ class PageDispatcher(Dispatcher):
             # putting the removal anywhere else would mean two places deciding
             # it, and the one that got missed would leak a subscriber, a target
             # entry or a buffered session per page exactly as before.
-            try:
-                self.browser._page_over(self)
-            except Exception:
-                pass
+            if not self._resources_released:
+                self._resources_released = True
+                try:
+                    self.browser._page_over(self)
+                except Exception:
+                    pass
+                self._detach_listeners()
+            # ⛔ `close` and `__dispose__` are emitted atomically under `Server._lock`
+            # so no sibling event can land between them.
+            self.emit_and_dispose("close")
+
+    def released(self) -> None:
+        """Idempotent cleanup when disposed via an ancestor cascade (bypassing `announce_closed`)."""
+        self._announced_closed = True
+        if self._resources_released:
+            return
+        self._resources_released = True
+        try:
+            self.browser._page_over(self)
+        except Exception:
+            pass
+        try:
             self._detach_listeners()
-            self.emit("close")
-            # ⛔ `dispose` (the `__dispose__` message) rides the SAME lock as
-            # the guard above, so two threads ending the page together cannot
-            # both pass `dispose`'s own check and send `__dispose__` twice.
-            self.dispose()
+        except Exception:
+            pass
         # ⛔ `close` FIRST, THEN `__dispose__`, which is the order the driver
         # uses and not a preference: the client resolves the close on the
         # event, and an object disposed before it is announced is one the
@@ -5257,6 +5389,55 @@ class PageDispatcher(Dispatcher):
 
 
 # ── context, browser, browser type ──────────────────────────────────────────
+def _normalize_http_credentials(raw: Any) -> Optional[List[Dict[str, str]]]:
+    """Normalize Playwright 1.61 (single dict) or 1.66+ (list of dicts) HTTP credentials."""
+    if raw is None:
+        return None
+    if isinstance(raw, dict):
+        items = [raw]
+    elif isinstance(raw, (list, tuple)):
+        items = [item for item in raw if isinstance(item, dict)]
+    else:
+        return None
+    normalized: List[Dict[str, str]] = []
+    for item in items:
+        entry: Dict[str, str] = {
+            "username": str(item.get("username") or ""),
+            "password": str(item.get("password") or ""),
+        }
+        if item.get("origin") is not None:
+            entry["origin"] = str(item["origin"])
+        normalized.append(entry)
+    return normalized or None
+
+
+def _initializer_context_options(options: Dict[str, Any]) -> Dict[str, Any]:
+    """Normalise context options carried in `BrowserContextInitializer` so strict
+    1.66+ schema validation accepts integer sizes and list-shaped credentials."""
+    out = dict(options or {})
+    if "httpCredentials" in out:
+        creds = _normalize_http_credentials(out.get("httpCredentials"))
+        if creds is None:
+            out.pop("httpCredentials", None)
+        else:
+            out["httpCredentials"] = creds
+    for key in ("viewport", "screen"):
+        val = out.get(key)
+        if isinstance(val, dict) and "width" in val and "height" in val:
+            out[key] = {"width": int(val["width"]), "height": int(val["height"])}
+    return out
+
+
+def _engine_http_credentials(raw: Any, *, browser_name: str) -> Any:
+    """Translate normalized HTTP credentials to the engine's wire shape."""
+    normalized = _normalize_http_credentials(raw)
+    if normalized is None:
+        return None
+    if browser_name == "chromium":
+        return normalized
+    return normalized[0]
+
+
 def _address(context_id: Optional[str], params: Dict) -> Dict:
     """The context a `Browser.*` command is about, in the form Juggler reads.
 
@@ -5442,7 +5623,7 @@ class ArtifactDispatcher(Dispatcher):
 
     def op_failure(self, params: Dict) -> Any:
         self.finished.wait()
-        return {"value": self.error}
+        return {"error": self.error}
 
     def op_cancel(self, params: Dict) -> Any:
         if not self.finished.is_set():
@@ -5476,6 +5657,7 @@ class BrowserContextDispatcher(Dispatcher):
         "setGeolocation": "op_set_geolocation",
         "setOffline": "op_set_offline",
         "setExtraHTTPHeaders": "op_set_extra_headers",
+        "setHTTPCredentials": "op_set_http_credentials",
         "storageState": "op_storage_state",
         "setStorageState": "op_set_storage_state",
         "setNetworkInterceptionPatterns": "op_set_interception",
@@ -5483,9 +5665,15 @@ class BrowserContextDispatcher(Dispatcher):
         "createTempFiles": "op_create_temp_files",
     }
 
+    _closing = False
+
     def __init__(self, server, browser: "BrowserDispatcher", options: Dict,
                  context_id: Optional[str]) -> None:
         self.browser = browser
+        self._close_lock = threading.RLock()
+        self._closing = False
+        self._closing_thread: Optional[int] = None
+        self._closed_event = threading.Event()
         #: The folders of this context's `createTempFiles` calls, removed when it ends (`released`).
         self._upload_folders: List[str] = []
         self._upload_folders_lock = threading.Lock()
@@ -5502,28 +5690,31 @@ class BrowserContextDispatcher(Dispatcher):
         tracing = TracingDispatcher(server, browser)
         request_context = APIRequestContextDispatcher(
             server, browser, {"tracing": tracing.channel})
-        request_context.emit("__adopt__", {"guid": tracing.guid})
+        request_context.adopt(tracing)
         super().__init__(server, browser, {
             "debugger": debugger.channel,
             "requestContext": request_context.channel,
             "tracing": tracing.channel,
-            "options": options,
+            "options": _initializer_context_options(options),
             # ⛔ `isChromium` was here and is gone: the vendored client never
             # reads it, and the Node driver does not send it either. An
             # initializer field nobody consumes is not free - it is a claim
             # about the protocol that the next reader has to check before
             # touching, and the protocol diff reports it forever.
         })
-        for child in (debugger, request_context, tracing):
-            self.emit("__adopt__", {"guid": child.guid})
-            # ⛔ ADOPTED ON THE WIRE, AND ADOPTED HERE TOO. They were announced
-            # under the browser (the client needs a parent it already knows) and
-            # adopted by the context, and `dispose` forgets a subtree by walking
-            # `parent`: left at the browser, the three outlived every context
-            # that made them, three registry entries per context for the life of
-            # the browser (measured at 500 contexts: 1,500). The page does the
-            # same with its main frame. The wire does not change.
-            child.parent = self
+        if self.disposed:
+            for child in (debugger, request_context, tracing):
+                child.dispose()
+        else:
+            for child in (debugger, request_context, tracing):
+                # ⛔ ADOPTED ON THE WIRE, AND ADOPTED HERE TOO. They were announced
+                # under the browser (the client needs a parent it already knows) and
+                # adopted by the context, and `dispose` forgets a subtree by walking
+                # `parent`: left at the browser, the three outlived every context
+                # that made them, three registry entries per context for the life of
+                # the browser (measured at 500 contexts: 1,500). The page does the
+                # same with its main frame. The wire does not change.
+                self.adopt(child)
         self.pages: List[PageDispatcher] = []
         self.intercepting = False
         #: The caller's context-level init scripts, in order. The engine's
@@ -5537,6 +5728,10 @@ class BrowserContextDispatcher(Dispatcher):
     @property
     def conn(self) -> "juggler.Connection":
         return self.browser.conn
+
+    @property
+    def is_closing_or_closed(self) -> bool:
+        return bool(getattr(self, "_closing", False) or self.disposed)
 
     def binding_native(self, name: str) -> str:
         """The name of the engine's native function for the exposed function `name`: unique to this context and this
@@ -5581,6 +5776,10 @@ class BrowserContextDispatcher(Dispatcher):
         here, and `browser.contexts` kept each one - with its options, its
         owner (the connection that made it, and through it the socket) and
         its init scripts - for the life of the browser."""
+        self._closing = True
+        closed_ev = getattr(self, "_closed_event", None)
+        if closed_ev is not None:
+            closed_ev.set()
         try:
             self.browser.contexts.remove(self)
         except ValueError:
@@ -5606,6 +5805,9 @@ class BrowserContextDispatcher(Dispatcher):
         """
         if params.get("rootDirName"):
             raise _folder_refused(params["rootDirName"])
+        if self.is_closing_or_closed:
+            raise juggler.TargetClosedError(
+                "Target page, context or browser has been closed")
         items = params.get("items") or []
         names = [_upload_file_name(item.get("name")) for item in items]
         for n, name in enumerate(names):
@@ -5618,10 +5820,15 @@ class BrowserContextDispatcher(Dispatcher):
         streams: List[WritableStreamDispatcher] = []
         try:
             for name, item in zip(names, items):
-                streams.append(WritableStreamDispatcher(self.server, self, os.path.join(folder, name), item.get("lastModifiedMs")))
+                stream = WritableStreamDispatcher(self.server, self, os.path.join(folder, name), item.get("lastModifiedMs"))
+                if stream.disposed:
+                    raise juggler.TargetClosedError(
+                        "Target page, context or browser has been closed")
+                streams.append(stream)
         except Exception:
             for stream in streams:
                 stream.release_file()
+                stream.dispose()
             self._remove_upload_folders(folders=[folder])
             raise
         return {"writableStreams": [stream.channel for stream in streams]}
@@ -5750,6 +5957,9 @@ class BrowserContextDispatcher(Dispatcher):
                 "newPage needs the page's number in the session "
                 "(pageNumber), reserved by the client at the call; got %r"
                 % (number,))
+        if self.is_closing_or_closed or self.browser.disposed:
+            raise juggler.TargetClosedError(
+                "Target page, context or browser has been closed")
         browser = self.browser
         # ⛔ NO BOUND OF ITS OWN on the engine's reply (issue #321). Playwright's
         # newPage carries no timeout, so the only bound that means anything is
@@ -5761,10 +5971,32 @@ class BrowserContextDispatcher(Dispatcher):
         # reply still ends in one of two ways: the engine answers, or the pipe
         # closes and the connection raises TargetClosedError at once.
         with browser._asking(self.context_id) as answered:
-            result = self.conn.send("Browser.newPage",
-                                    _address(self.context_id, {}), timeout=None)
+            if self.is_closing_or_closed:
+                raise juggler.TargetClosedError(
+                    "Target page, context or browser has been closed")
+            if isinstance(self.conn, juggler.Connection):
+                # Firefox's Juggler can leave an in-flight Browser.newPage
+                # promise unanswered forever when Browser.removeBrowserContext
+                # tears down the container concurrently. Wait without any
+                # timeout of our own while open (issue #321), but bail out
+                # cleanly as soon as this context or browser begins closing.
+                pending = self.conn.send_async(
+                    "Browser.newPage", _address(self.context_id, {}))
+                while not pending._ready.wait(0.05):
+                    if self.is_closing_or_closed or self.browser.disposed:
+                        with self.conn._lock:
+                            self.conn._pending.pop(pending._msg_id, None)
+                        raise juggler.TargetClosedError(
+                            "Target page, context or browser has been closed")
+                result, _ = pending.wait(timeout=None)
+            else:
+                result = self.conn.send("Browser.newPage",
+                                        _address(self.context_id, {}), timeout=None)
             answered(result["targetId"], number)
-        page = browser._wait_for_page(result["targetId"], timeout=60.0)
+        page = browser._wait_for_page(result["targetId"], timeout=60.0, context=self)
+        if self.is_closing_or_closed or getattr(page, "disposed", False):
+            raise juggler.TargetClosedError(
+                "Target page, context or browser has been closed")
         return {"page": page.channel}
 
     # ── cookies, permissions, geolocation ───────────────────────────────────
@@ -5844,6 +6076,13 @@ class BrowserContextDispatcher(Dispatcher):
             "set_extra_http_headers() is not wired yet: it needs request "
             "interception, which is the network group")
 
+    def op_set_http_credentials(self, params: Dict) -> Any:
+        raw = (params.get("httpCredentials") if "httpCredentials" in params
+               else params.get("credentials"))
+        creds = _engine_http_credentials(raw, browser_name=self.browser.browser_name)
+        self._browser_send("Browser.setHTTPCredentials", {"credentials": creds})
+        return None
+
     def op_storage_state(self, params: Dict) -> Any:
         """⛔ COOKIES ONLY, and it says so. Upstream also collects localStorage
         per origin by evaluating in every page; returning just the cookies with
@@ -5853,44 +6092,57 @@ class BrowserContextDispatcher(Dispatcher):
         return {"cookies": result.get("cookies") or [], "origins": []}
 
     def op_close(self, params: Dict) -> Any:
-        if self.context_id is None:
-            # ⛔ THE DEFAULT CONTEXT IS NEVER REMOVED, and closing it closes
-            # the browser: that is what upstream does for a persistent context,
-            # whose only context it is. `Browser.removeBrowserContext` on it
-            # would make Juggler's `destroy()` unregister the default from its
-            # maps and leave a browser that no command can address.
-            self.browser.end_waits_of(self)
-            for page in list(self.pages):
-                try:
-                    page.announce_closed()
-                except Exception:
-                    pass
-            self.emit("close")
-            self.dispose()
-            self.browser.op_close({})
+        with self._close_lock:
+            if self._closing or self.disposed:
+                already_closing = True
+                same_thread = (self._closing_thread == threading.get_ident())
+            else:
+                self._closing = True
+                self._closing_thread = threading.get_ident()
+                already_closing = False
+                same_thread = True
+        if already_closing:
+            if not same_thread:
+                self._closed_event.wait()
             return None
         try:
-            self.conn.send("Browser.removeBrowserContext",
+            # Wake any pending adoptions / newPage / session_for waiters BEFORE
+            # sending Browser.removeBrowserContext so nothing stalls for 60s.
+            self.browser.end_waits_of(self)
+            if self.context_id is not None:
+                try:
+                    self.conn.send("Browser.removeBrowserContext",
                                    {"browserContextId": self.context_id},
                                    timeout=None)
-        except Exception:
-            pass
-        # ⛔ THE PAGES ARE TOLD FIRST, and this was missing entirely.
-        # Measured against the Node driver on the same session: the driver
-        # emits `close` on the page, the context AND the browser; this server
-        # emitted the last two. The consequence is not cosmetic - the client
-        # sets `is_closed()` and fires `page.on("close")` from that event, so
-        # a page belonging to a closed context stayed "open" forever, and any
-        # code waiting for it to close waited for good.
-        self.browser.end_waits_of(self)
-        for page in list(self.pages):
-            try:
-                page.announce_closed()
-            except Exception:
-                pass
-        self.emit("close")
-        self.dispose()
-        return None
+                except Exception:
+                    pass
+            # ⛔ THE PAGES ARE TOLD FIRST, in a loop until empty so a page
+            # racing `_enter_announced` right as `_closing` flipped cannot slip
+            # past without its `close` event.
+            while True:
+                with self.browser._targets_lock:
+                    pages = list(self.pages)
+                if not pages:
+                    break
+                for page in pages:
+                    try:
+                        page.announce_closed()
+                    except Exception:
+                        pass
+                with self.browser._targets_lock:
+                    if list(self.pages) == pages:
+                        self.pages.clear()
+                        break
+            self.browser.end_waits_of(self)
+            self.emit_and_dispose("close")
+            self._closed_event.set()
+            if self.context_id is None:
+                # ⛔ THE DEFAULT CONTEXT IS NEVER REMOVED, and closing it closes
+                # the browser: that is what upstream does for a persistent context.
+                self.browser.op_close({})
+            return None
+        finally:
+            self._closed_event.set()
 
 
 # The value Playwright's client sends for "this option is not overridden".
@@ -6047,10 +6299,13 @@ class BrowserDispatcher(Dispatcher):
         # dropping events that arrived before their reader existed.
         self._buffered: Dict[str, List] = {}
         self._buffer_lock = threading.Lock()
+        self._forgotten_sessions: "collections.OrderedDict[str, None]" = collections.OrderedDict()
+        self.FORGOTTEN_CAP = 1024
         #: Sessions that already have a reader. Buffering one of these would be
         #: a leak with no purpose, and replaying into it would deliver every
         #: event twice.
         self._live: set = set()
+        self._closing = False
         #: A page that never gets a `PageDispatcher` would otherwise buffer for
         #: the life of the browser. Enough to hold the burst that precedes a
         #: `newPage` reply, far too little to be a leak.
@@ -6195,26 +6450,34 @@ class BrowserDispatcher(Dispatcher):
 
     def _number_of_requested(self, target_id: str,
                              browser_context_id: Optional[str],
-                             timeout: float) -> int:
+                             timeout: float) -> Tuple[int, bool]:
         """The number of a target that attached while a `newPage` of its
-        context was unanswered: the number that request named for it, or -
-        once every request of the context is answered and none named it - a
-        page the site opened, numbered as a stray."""
+        context was unanswered: returns `(number, is_requested)` so a stray
+        popup arriving alongside an in-flight `newPage` is never mistaken for
+        the requested page."""
         deadline = time.monotonic() + timeout
         with self._pages_ready:
             while True:
                 number = self._answered_numbers.pop(target_id, None)
                 if number is not None:
-                    return number
+                    return number, True
+                if self._is_context_closing_or_closed(browser_context_id):
+                    raise juggler.TargetClosedError(
+                        "Target page, context or browser has been closed")
                 if not self._unanswered.get(browser_context_id):
                     self._strays += 1
-                    return popup_number(None, self._strays)
+                    return popup_number(None, self._strays), False
                 left = deadline - time.monotonic()
                 if left <= 0:
                     raise ProtocolException(
                         "target %s attached while a newPage was in flight, "
                         "and no answer named it in %.0fs" % (target_id, timeout))
                 self._pages_ready.wait(left)
+
+    def _is_context_closing_or_closed(self, browser_context_id: Optional[str]) -> bool:
+        if getattr(self, "_closing", False) or self.disposed:
+            return True
+        return self._context_for_popup(browser_context_id) is None
 
     def _route_browser_event(self, method: str, params: Dict, session) -> None:
         if session and method in _Adoption.TRACED:
@@ -6225,8 +6488,12 @@ class BrowserDispatcher(Dispatcher):
                         break
         if method == "Browser.attachedToTarget":
             info = params.get("targetInfo") or {}
+            attached_sid = params.get("sessionId")
+            if attached_sid:
+                with self._buffer_lock:
+                    self._forgotten_sessions.pop(attached_sid, None)
             with self._sessions_ready:
-                self._sessions[info.get("targetId")] = params.get("sessionId")
+                self._sessions[info.get("targetId")] = attached_sid
                 self._sessions_ready.notify_all()
             # ⛔ EVERY page target is adopted, not just requested ones. This
             # listener runs on the connection's reader thread, so it only
@@ -6249,7 +6516,7 @@ class BrowserDispatcher(Dispatcher):
                                 params.get("sessionId"))
         if session:
             with self._buffer_lock:
-                if session not in self._live:
+                if session not in self._live and session not in self._forgotten_sessions:
                     held = self._buffered.setdefault(session, [])
                     if len(held) < self.BUFFER_CAP:
                         held.append((method, params))
@@ -6291,8 +6558,13 @@ class BrowserDispatcher(Dispatcher):
         with self._buffer_lock:
             self._buffered.pop(session, None)
             self._live.discard(session)
+            self._forgotten_sessions.pop(session, None)
+            self._forgotten_sessions[session] = None
+            while len(self._forgotten_sessions) > self.FORGOTTEN_CAP:
+                self._forgotten_sessions.popitem(last=False)
 
-    def session_for(self, target_id: str, timeout: float) -> str:
+    def session_for(self, target_id: str, timeout: float,
+                    context: Optional["BrowserContextDispatcher"] = None) -> str:
         """⛔ The session arrives as an EVENT, not in the reply to `newPage`.
         Polling the dict without waiting on the condition is a race that passes
         on a fast machine and fails on a loaded one."""
@@ -6300,6 +6572,11 @@ class BrowserDispatcher(Dispatcher):
         deadline = time.monotonic() + timeout
         with self._sessions_ready:
             while target_id not in self._sessions:
+                if ((context is not None and context.is_closing_or_closed)
+                        or getattr(self, "_closing", False)
+                        or self.disposed):
+                    raise juggler.TargetClosedError(
+                        "Target page, context or browser has been closed")
                 left = deadline - time.monotonic()
                 if left <= 0:
                     raise ProtocolException(
@@ -6325,23 +6602,38 @@ class BrowserDispatcher(Dispatcher):
         popup_number`), so a popup landing between two `new_page()` calls
         does not shift the second one's number.
         """
+        drop_spontaneous = False
         with self._targets_lock:
             if not self._adopt_enabled:
                 return
             if target_id in self._page_targets or target_id in self._adoptions:
                 return
             opener = self._page_targets.get(opener_id) if opener_id else None
-            self._adoptions[target_id] = _Adoption(target_id, opener, browser_context_id, session_id)
-            if opener is not None:
-                opener.popups_opened += 1
-                number: Optional[int] = popup_number(opener.number,
-                                                     opener.popups_opened)
-            elif (target_id in self._answered_numbers
-                  or self._unanswered.get(browser_context_id)):
-                number = None
+            maybe_requested = (
+                opener is None
+                and (target_id in self._answered_numbers
+                     or bool(self._unanswered.get(browser_context_id)))
+            )
+            if not maybe_requested and self._context_for_popup(browser_context_id) is None:
+                drop_spontaneous = True
             else:
-                self._strays += 1
-                number = popup_number(None, self._strays)
+                self._adoptions[target_id] = _Adoption(target_id, opener, browser_context_id, session_id)
+                if opener is not None:
+                    opener.popups_opened += 1
+                    number: Optional[int] = popup_number(opener.number,
+                                                         opener.popups_opened)
+                elif maybe_requested:
+                    number = None
+                else:
+                    self._strays += 1
+                    number = popup_number(None, self._strays)
+        if drop_spontaneous:
+            with self._sessions_ready:
+                if session_id is None or self._sessions.get(target_id) == session_id:
+                    self._sessions.pop(target_id, None)
+            if session_id:
+                self.forget(session_id)
+            return
         self._starter.start(
             target=self._adopt_target,
             args=(target_id, session_id, browser_context_id, opener, number),
@@ -6362,23 +6654,74 @@ class BrowserDispatcher(Dispatcher):
             adoption.page = page
             adoption.state = "waiting"
             adoption.note("waiting" + (" (gone while building)" if page.gone_while_building else ""))
-            return adoption.gone or page.gone_while_building
+            return (adoption.gone or page.gone_while_building
+                    or getattr(page, "_announced_closed", False)
+                    or getattr(page, "disposed", False))
 
-    def _enter_announced(self, adoption: "_Adoption", page: "PageDispatcher", context: "BrowserContextDispatcher") -> Tuple[bool, List]:
-        """The client is told of the page, and the page is registered. Returns whether the engine took the target away before this
-        point (the close is announced right after the page, so the client always sees the page before its close) and the downloads that
-        waited for the page to be announced."""
-        page.announce(context, replay=not adoption.requested)
+    def _enter_announced(self, adoption: "_Adoption", page: "PageDispatcher", context: "BrowserContextDispatcher") -> Tuple[bool, bool, List]:
+        """The client is told of the page, and the page is registered. Returns `(announced, gone, pending)`."""
+        close_lock = getattr(page, "_close_lock", None)
+        cm = close_lock if close_lock is not None else contextlib.nullcontext()
+        with cm:
+            with self._targets_lock:
+                if (context.is_closing_or_closed
+                        or getattr(page, "_announced_closed", False)
+                        or getattr(page, "disposed", False)):
+                    adoption.note("dropped: closed before announce")
+                    self._dropped.append((adoption.target_id, adoption.trace_text()))
+                    self._adoptions.pop(adoption.target_id, None)
+                    self._remember_opener(adoption)
+                    pending = self._take_downloads(adoption)
+                    if adoption.requested:
+                        self._adopt_errors[adoption.target_id] = juggler.TargetClosedError(
+                            "Target page, context or browser has been closed")
+                    self._pages_ready.notify_all()
+                    return False, True, pending
+                context.pages.append(page)
+            page.announce(context, replay=not adoption.requested)
+            with self._targets_lock:
+                adoption.state = "announced"
+                adoption.note("announced" + (" (gone)" if adoption.gone else ""))
+                gone = adoption.gone
+                self._adoptions.pop(adoption.target_id, None)
+                pending = self._take_downloads(adoption)
+                self._page_targets[adoption.target_id] = page
+                self._pages_ready.notify_all()
+        return True, gone, pending
+
+    def _drop_spontaneous(
+        self,
+        adoption: Optional["_Adoption"],
+        target_id: str,
+        session_id: Optional[str],
+        page: Optional["PageDispatcher"] = None,
+        reason: str = "dropped: its context closed",
+    ) -> None:
+        if page is not None:
+            try:
+                page.announce_closed()
+            except Exception:
+                pass
         with self._targets_lock:
-            adoption.state = "announced"
-            adoption.note("announced" + (" (gone)" if adoption.gone else ""))
-            gone = adoption.gone
-            self._adoptions.pop(adoption.target_id, None)
+            if adoption is not None:
+                adoption.note(reason)
+                trace = adoption.trace_text()
+            else:
+                trace = reason
+            self._dropped.append((target_id, trace))
+            self._adoptions.pop(target_id, None)
+            self._remember_opener(adoption)
             pending = self._take_downloads(adoption)
-            self._page_targets[adoption.target_id] = page
-            context.pages.append(page)
             self._pages_ready.notify_all()
-        return gone, pending
+        with self._sessions_ready:
+            if session_id is None or self._sessions.get(target_id) == session_id:
+                self._sessions.pop(target_id, None)
+        if session_id:
+            try:
+                self.forget(session_id)
+            except Exception:
+                pass
+        self._say_downloads(pending)
 
     def _remember_opener(self, adoption: Optional["_Adoption"]) -> None:
         """Under `_targets_lock`, in the step that removes the record of a target that is NOT announced."""
@@ -6425,14 +6768,34 @@ class BrowserDispatcher(Dispatcher):
         with self._targets_lock:
             adoption = self._adoptions.get(target_id)
         page = None
+        context = None
+        session = session_id
         requested = number is None
         try:
             self._enter_building(adoption, requested)
             if number is None:
-                number = self._number_of_requested(
+                number, requested = self._number_of_requested(
                     target_id, browser_context_id, timeout=60.0)
-            session = session_id or self.session_for(target_id, timeout=20.0)
+                if adoption is not None:
+                    with self._targets_lock:
+                        adoption.requested = requested
             context = self._context_for_popup(browser_context_id)
+            if context is None:
+                if requested:
+                    raise juggler.TargetClosedError(
+                        "Target page, context or browser has been closed")
+                self._drop_spontaneous(adoption, target_id, session,
+                                       reason="dropped: its context closed")
+                return
+            session = session or self.session_for(
+                target_id, timeout=20.0, context=context)
+            if context.is_closing_or_closed:
+                if requested:
+                    raise juggler.TargetClosedError(
+                        "Target page, context or browser has been closed")
+                self._drop_spontaneous(adoption, target_id, session,
+                                       reason="dropped: its context closed")
+                return
             page = PageDispatcher(self.server, context, session, target_id,
                                   number, opener=opener, is_gone=lambda: adoption.gone)
             gone = self._enter_waiting(adoption, page)
@@ -6445,17 +6808,13 @@ class BrowserDispatcher(Dispatcher):
                 # Gone before it was ready (a download's empty tab, a popup the site closed at once): announced and closed right
                 # after, as Playwright's is.
                 gone = True
-            if gone and not requested and context.disposed:
+            if requested and (gone or context.is_closing_or_closed or getattr(page, "disposed", False)):
+                raise juggler.TargetClosedError(
+                    "Target page, context or browser has been closed")
+            if not requested and context.is_closing_or_closed:
                 # Its context closed while it waited for a ready that never came: it was never announced and is not now.
-                page.announce_closed()
-                with self._targets_lock:
-                    adoption.note("dropped: its context closed")
-                    self._dropped.append((target_id, adoption.trace_text()))
-                    self._adoptions.pop(target_id, None)
-                    self._remember_opener(adoption)
-                    pending = self._take_downloads(adoption)
-                    self._pages_ready.notify_all()
-                self._say_downloads(pending)
+                self._drop_spontaneous(adoption, target_id, session, page=page,
+                                       reason="dropped: its context closed")
                 return
             # ⛔ THE EVENTS THAT COME WITH THE READY ARE APPLIED FIRST. The engine says Page.ready and, in the same turn, the commit of
             # the document that made the page ready: announced between the two, the page tells its client `about:blank` (3 of 4 popups
@@ -6464,11 +6823,60 @@ class BrowserDispatcher(Dispatcher):
             page.settle_events()
             # ⛔ `page` BEFORE the registration, on purpose: the client always sees the page before its close, never a close for a page it
             # has not met.
-            gone_at_announce, pending = self._enter_announced(adoption, page, context)
+            announced, gone_at_announce, pending = self._enter_announced(adoption, page, context)
             self._say_downloads(pending)
+            if not announced:
+                try:
+                    page.announce_closed()
+                except Exception:
+                    pass
+                with self._sessions_ready:
+                    if session is None or self._sessions.get(target_id) == session:
+                        self._sessions.pop(target_id, None)
+                if session:
+                    try:
+                        self.forget(session)
+                    except Exception:
+                        pass
+                return
             if gone_at_announce:
                 page.announce_closed()
+        except juggler.TargetClosedError as closed_err:
+            if not requested:
+                self._drop_spontaneous(adoption, target_id, session, page=page,
+                                       reason="dropped: target or context closed")
+                return
+            if page is not None:
+                try:
+                    page.announce_closed()
+                except Exception:
+                    pass
+            with self._targets_lock:
+                trace = adoption.trace_text() if adoption is not None else "no record of the target"
+                self._dropped.append((target_id, trace))
+                self._adoptions.pop(target_id, None)
+                self._remember_opener(adoption)
+                pending = self._take_downloads(adoption)
+                self._adopt_errors[target_id] = closed_err
+                while len(self._adopt_errors) > 64:
+                    self._adopt_errors.pop(next(iter(self._adopt_errors)))
+                self._pages_ready.notify_all()
+            with self._sessions_ready:
+                if session is None or self._sessions.get(target_id) == session:
+                    self._sessions.pop(target_id, None)
+            if session:
+                try:
+                    self.forget(session)
+                except Exception:
+                    pass
+            self._say_downloads(pending)
         except Exception as failure:
+            if (not requested and _target_is_gone(failure)
+                    and (context is None or context.is_closing_or_closed
+                         or getattr(self, "_closing", False) or self.disposed)):
+                self._drop_spontaneous(adoption, target_id, session, page=page,
+                                       reason="dropped: target or context closed")
+                return
             if page is not None:
                 # Built and never announced (not ready in time): its listeners and its object on the client go.
                 try:
@@ -6497,9 +6905,12 @@ class BrowserDispatcher(Dispatcher):
                     pass
                 self._pages_ready.notify_all()
             self._say_downloads(pending)
+            with self._sessions_ready:
+                if session is None or self._sessions.get(target_id) == session:
+                    self._sessions.pop(target_id, None)
             try:
-                if session_id:
-                    self.forget(session_id)
+                if session:
+                    self.forget(session)
             except Exception:
                 pass
             try:
@@ -6511,31 +6922,39 @@ class BrowserDispatcher(Dispatcher):
                 pass
 
     def _context_for_popup(self, browser_context_id: Optional[str]
-                           ) -> "BrowserContextDispatcher":
+                           ) -> Optional["BrowserContextDispatcher"]:
         """The context an engine target belongs to. The DEFAULT context (a
         persistent launch) is addressed by ABSENCE - `context_id None` - which
-        is also what the event omits, so the two Nones meet here."""
+        is also what the event omits, so the two Nones meet here. Returns None
+        when unknown, closing, or disposed."""
         for context in list(self.contexts):
-            # A closed context stays in `self.contexts`; a target that attaches
-            # to it late must not become a page of an object already disposed.
-            if context.context_id == browser_context_id and not context.disposed:
+            if (context.context_id == browser_context_id
+                    and not getattr(context, "is_closing_or_closed", context.disposed)):
                 return context
-        raise ProtocolException(
-            "popup arrived for unknown browserContextId %r: its context was "
-            "closed or never existed here" % (browser_context_id,))
+        return None
 
-    def _wait_for_page(self, target_id: str, timeout: float) -> PageDispatcher:
+    def _wait_for_page(self, target_id: str, timeout: float,
+                       context: Optional["BrowserContextDispatcher"] = None) -> PageDispatcher:
         """The `newPage` half of the single creation path: the adoption thread
         owns the build, this only waits for it (or re-raises its failure)."""
         deadline = time.monotonic() + timeout
         with self._pages_ready:
             while True:
-                page = self._page_targets.get(target_id)
-                if page is not None:
-                    return page
                 failure = self._adopt_errors.pop(target_id, None)
                 if failure is not None:
                     raise failure
+                page = self._page_targets.get(target_id)
+                if page is not None:
+                    if (getattr(page, "disposed", False)
+                            or (context is not None and context.is_closing_or_closed)):
+                        raise juggler.TargetClosedError(
+                            "Target page, context or browser has been closed")
+                    return page
+                if ((context is not None and context.is_closing_or_closed)
+                        or getattr(self, "_closing", False)
+                        or self.disposed):
+                    raise juggler.TargetClosedError(
+                        "Target page, context or browser has been closed")
                 left = deadline - time.monotonic()
                 if left <= 0:
                     raise ProtocolException(
@@ -6554,6 +6973,9 @@ class BrowserDispatcher(Dispatcher):
                     a.gone = True
                     if a.state == "waiting" and a.page is not None:
                         waiting.append(a.page)
+            self._pages_ready.notify_all()
+        with self._sessions_ready:
+            self._sessions_ready.notify_all()
         for page in waiting:
             try:
                 page.lifecycle.detach()
@@ -6670,6 +7092,9 @@ class BrowserDispatcher(Dispatcher):
     )
 
     def op_new_context(self, params: Dict) -> Any:
+        if getattr(self, "_closing", False) or self.disposed:
+            raise juggler.TargetClosedError(
+                "Target page, context or browser has been closed")
         # ⛔ NO BOUND OF ITS OWN, on this or on any option below, for the
         # reason `op_new_page` gives (#321): Playwright's newContext carries no
         # timeout, and the first context of a session is created in the same
@@ -6687,6 +7112,14 @@ class BrowserDispatcher(Dispatcher):
             raise
         context = BrowserContextDispatcher(self.server, self, params,
                                            context_id)
+        if context.disposed:
+            try:
+                self.conn.send("Browser.removeBrowserContext",
+                               {"browserContextId": context_id}, timeout=None)
+            except Exception:
+                pass
+            raise juggler.TargetClosedError(
+                "Target page, context or browser has been closed")
         self.contexts.append(context)
         self.emit("context", {"context": context.channel})
         return {"context": context.channel}
@@ -6803,9 +7236,12 @@ class BrowserDispatcher(Dispatcher):
                             "geolocation": geolocation})
         credentials = params.get("httpCredentials")
         if credentials:
-            self._context_send("Browser.setHTTPCredentials",
-                           {"browserContextId": context_id,
-                            "credentials": credentials})
+            normalized_creds = _engine_http_credentials(
+                credentials, browser_name=self.browser_name)
+            if normalized_creds is not None:
+                self._context_send("Browser.setHTTPCredentials",
+                               {"browserContextId": context_id,
+                                "credentials": normalized_creds})
         if params.get("ignoreHTTPSErrors"):
             self._context_send("Browser.setIgnoreHTTPSErrors",
                            {"browserContextId": context_id,
@@ -6887,8 +7323,12 @@ class BrowserDispatcher(Dispatcher):
         return path
 
     def _on_download_created(self, params: Dict) -> None:
-        context = next((c for c in self.contexts
-                        if c.context_id == params.get("browserContextId")), None)
+        context = next(
+            (c for c in list(self.contexts)
+             if c.context_id == params.get("browserContextId")
+             and not getattr(c, "is_closing_or_closed", getattr(c, "disposed", False))),
+            None,
+        )
         target = params.get("pageTargetId")
         with self._targets_lock:
             announced = self._page_targets.get(target)
@@ -6911,6 +7351,8 @@ class BrowserDispatcher(Dispatcher):
         directory = self._downloads_dir(params.get("browserContextId"))
         artifact = ArtifactDispatcher(self.server, context, params["uuid"],
                                       os.path.join(directory, params["uuid"]))
+        if getattr(artifact, "disposed", False):
+            return
         self._artifacts[params["uuid"]] = artifact
         if page is not None or origin is not None:
             # ⛔ THE ENGINE ENDS A NAVIGATION THAT BECAME A DOWNLOAD WITH NO
@@ -6929,7 +7371,7 @@ class BrowserDispatcher(Dispatcher):
                 page.lifecycle._on_event("Page.navigationAborted", {
                     "frameId": frame.id, "navigationId": frame.navigation,
                     "errorText": "Download is starting"})
-            if origin is not None:
+            if origin is not None and not getattr(origin, "disposed", False):
                 payload = {"url": params.get("url") or "",
                            "suggestedFilename": params.get("suggestedFileName") or "",
                            "artifact": artifact.channel}
@@ -7003,8 +7445,14 @@ class BrowserDispatcher(Dispatcher):
         `browserContextId`. That is what this returns, with the same options
         applied the same way.
         """
+        if getattr(self, "_closing", False) or self.disposed:
+            raise juggler.TargetClosedError(
+                "Target page, context or browser has been closed")
         self._apply_context_options(None, params)
         context = BrowserContextDispatcher(self.server, self, params, None)
+        if context.disposed:
+            raise juggler.TargetClosedError(
+                "Target page, context or browser has been closed")
         self.contexts.append(context)
         self.emit("context", {"context": context.channel})
         return {"context": context.channel}
@@ -7017,12 +7465,36 @@ class BrowserDispatcher(Dispatcher):
         return self.server.object(guid).op_new_page({"pageNumber": number})
 
     def op_close(self, params: Dict) -> Any:
+        self._closing = True
+        for ctx in list(self.contexts):
+            ctx._closing = True
+            try:
+                self.end_waits_of(ctx)
+            except Exception:
+                pass
+        with self._targets_lock:
+            waiting = []
+            for a in self._adoptions.values():
+                a.gone = True
+                if a.state == "waiting" and a.page is not None:
+                    waiting.append(a.page)
+            self._pages_ready.notify_all()
+        with self._sessions_ready:
+            self._sessions_ready.notify_all()
+        for page in waiting:
+            try:
+                page.lifecycle.detach()
+            except Exception:
+                pass
+        try:
+            self.conn.remove_listener(self._route_browser_event)
+        except Exception:
+            pass
         try:
             self.conn.close()
         except Exception:
             pass
-        self.emit("close")
-        self.dispose()
+        self.emit_and_dispose("close")
         return None
 
 
@@ -7120,7 +7592,13 @@ class BrowserTypeDispatcher(Dispatcher):
         # those sessions kept their profile. `after_shutdown` runs once
         # `conn.close` has waited for the browser to exit.
         launch_prefs, session_env = session_for_launch(
-            params.get("firefoxUserPrefs") or {}, executable, params.get("proxy"))
+            params.get("firefoxUserPrefs") or {},
+            executable,
+            params.get("proxy"),
+            timezone=params.get("timezoneId") or "",
+            locale=params.get("locale") or "auto",
+            ignore_https_errors=bool(params.get("ignoreHTTPSErrors")),
+        )
         # Read BEFORE `take_session_motion` takes it out: it never reaches the profile.
         udp_stun_servers = session_udp_stun_servers(launch_prefs)
         udp_exit = session_udp_exit(launch_prefs)
@@ -7253,12 +7731,44 @@ class LocalUtilsDispatcher(Dispatcher):
         return None
 
 
+class _UnservedBrowserType(RefusingDispatcher):
+    """Stub for removed browser types (WebKit) required by PlaywrightInitializer."""
+    TYPE = "BrowserType"
+    REASON = "invisible_playwright drives Firefox and Chromium only"
+
+    def __init__(self, server, name: str) -> None:
+        super().__init__(server, None, {"executablePath": "", "name": name})
+
+
+class _UnservedAndroid(RefusingDispatcher):
+    """Stub for Android required by PlaywrightInitializer."""
+    TYPE = "Android"
+    REASON = "Android devices are not served"
+
+    def __init__(self, server) -> None:
+        super().__init__(server, None, {})
+
+
+class _UnservedElectron(RefusingDispatcher):
+    """Stub for Electron required by PlaywrightInitializer."""
+    TYPE = "Electron"
+    REASON = "Electron is not served"
+
+    def __init__(self, server) -> None:
+        super().__init__(server, None, {})
+
+
 class JugglerServer(Server):
     """The whole Playwright protocol, answered in this process."""
 
     def object(self, guid: str) -> Dispatcher:
-        obj = self._objects.get(guid)
+        with self._lock:
+            obj = self._objects.get(guid)
+            gone = guid in self._disposed if obj is None else False
         if obj is None:
+            if gone:
+                raise juggler.TargetClosedError(
+                    "Target page, context or browser has been closed")
             raise ProtocolException("no object %r" % guid)
         return obj
 
@@ -7334,18 +7844,18 @@ class JugglerServer(Server):
 
         browser_type = BrowserTypeDispatcher(self)
         chromium_type = ChromiumBrowserTypeDispatcher(self)
+        webkit_type = _UnservedBrowserType(self, "webkit")
+        android = _UnservedAndroid(self)
+        electron = _UnservedElectron(self)
         utils = LocalUtilsDispatcher(self)
         playwright = PlaywrightDispatcher(
             self, None, {"firefox": browser_type.channel,
                          "chromium": chromium_type.channel,
+                         "webkit": webkit_type.channel,
+                         "android": android.channel,
+                         "electron": electron.channel,
                          "utils": utils.channel},
             guid="Playwright")
         return {"playwright": playwright.channel}
-
-
-
-
-
-
 
 

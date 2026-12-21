@@ -672,14 +672,14 @@ def test_the_client_wraps_only_the_explicit_move():
     """The client does not walk any more: `Frame` and `Mouse.click/wheel` are the
     plain protocol calls, and the server draws the rest. A wrapper that came
     back on one of them would humanise twice."""
-    from invisible_playwright._pw._impl._frame import Frame
-    from invisible_playwright._pw._impl._input import Mouse
+    from invisible_playwright._pw._impl.frame import Frame
+    from invisible_playwright._pw._impl.input import Mouse
 
     assert _cursor._ensure_patched() is True
     assert getattr(Mouse.move, _cursor._MARKER, False)
-    for name in ("_click", "dblclick", "hover", "tap", "check", "uncheck"):
+    for name in ("click", "dblclick", "hover", "tap", "check", "uncheck"):
         assert not getattr(getattr(Frame, name), _cursor._MARKER, False), name
-    for name in ("_click", "wheel", "click", "dblclick", "down", "up"):
+    for name in ("wheel", "click", "dblclick", "down", "up"):
         assert not getattr(getattr(Mouse, name), _cursor._MARKER, False), name
 
 
@@ -689,7 +689,7 @@ def test_the_wrapper_accepts_the_arguments_the_bindings_actually_pass():
     ``move(x=, y=, steps=)``. A wrapper that renames one of those parameters
     does not shadow the method, it raises TypeError on every call to it, and no
     amount of testing the wrapper positionally would show it."""
-    from invisible_playwright._pw._impl._input import Mouse
+    from invisible_playwright._pw._impl.input import Mouse
 
     assert _cursor._ensure_patched() is True
     original = inspect.signature(
@@ -702,7 +702,7 @@ def test_the_wrapper_accepts_the_arguments_the_bindings_actually_pass():
 def test_the_funnel_the_server_reads_still_exists():
     """The explicit move is the one thing the client marks; if the bindings
     rename it the mark lands on nothing and every session's own moves teleport."""
-    from invisible_playwright._pw._impl._input import Mouse
+    from invisible_playwright._pw._impl.input import Mouse
 
     assert callable(getattr(Mouse, "move", None))
     assert '"mouseMove"' in inspect.getsource(_cursor._wrap_mouse_move(Mouse.move))
@@ -710,7 +710,7 @@ def test_the_funnel_the_server_reads_still_exists():
 
 @pytest.mark.unit
 def test_the_wrapper_is_installed_exactly_once():
-    from invisible_playwright._pw._impl._input import Mouse
+    from invisible_playwright._pw._impl.input import Mouse
 
     assert _cursor._ensure_patched() is True
     first = Mouse.move

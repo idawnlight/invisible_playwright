@@ -53,12 +53,12 @@ def test_the_server_reads_the_key_the_client_actually_sends():
     go red over its own documentation.
     """
     from invisible_playwright._juggler.server import FrameDispatcher
-    from invisible_playwright._pw._impl._frame import Frame
+    from invisible_playwright._pw._impl.frame import Frame
 
     sent = re.sub(r"#[^\n]*", "", inspect.getsource(Frame.wait_for_timeout))
     read = re.sub(r"#[^\n]*", "", inspect.getsource(FrameDispatcher.op_wait_for_timeout))
 
-    assert '"waitTimeout"' in sent, (
+    assert "waitTimeout=" in sent or '"waitTimeout"' in sent, (
         "the vendored client no longer sends waitTimeout; it is upstream "
         "Playwright's own parameter name and should not have been changed")
     assert '"waitTimeout"' in read, (

@@ -66,6 +66,7 @@ def _bare_page():
     page.disposed = False
     page.parent = None
     page.initializer = {}
+    server.register(page)
     page._requests = {}
     page._request_log = []
     page._navigation_requests = {}
@@ -83,7 +84,16 @@ def _bare_page():
     page.context = SimpleNamespace(emit=lambda *a, **k: None, intercepting=False,
                                    options={})
     page.frame = SimpleNamespace(frame_id="F1")
-    page.frame_for = lambda fid: SimpleNamespace(channel={"guid": "frame@%s" % fid})
+
+    def _stub_frame(fid):
+        guid = "frame@%s" % fid
+        if guid not in server._objects:
+            stub = SimpleNamespace(guid=guid, TYPE="Frame", parent=page,
+                                   disposed=False, channel={"guid": guid})
+            server.register(stub)
+        return server._objects[guid]
+
+    page.frame_for = _stub_frame
     return page
 
 
@@ -98,11 +108,13 @@ def test_new_document_request_is_a_channel_or_omitted(has_request, source):
     frame = object.__new__(FrameDispatcher)
     frame.server = page.server
     frame.guid = "frame@1"
+    frame.parent = page
     frame.disposed = False
     frame.page = page
     frame.frame_id = "F1"
     frame.told_states = {"commit"}
     frame.told_commit = None
+    page.server.register(frame)
     page.frame_for = lambda fid: frame
 
     def committed():

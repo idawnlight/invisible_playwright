@@ -132,17 +132,13 @@ def pytest_sessionstart(session):
     binary = os.environ.get("INVPW_BINARY_PATH")
     if not binary:
         return
-    from invisible_playwright._pw._impl import _browser_type as _bt
+    from invisible_playwright._pw._impl import browser_type as _bt
 
     original = _bt.BrowserType.launch
 
     async def launch(self, *args, **kwargs):
-        # ⛔ `executablePath`, camelCase: the impl layer takes the wire
-        # spelling, and `executable_path` would be swallowed by nothing and
-        # silently ignored - the launch would refuse exactly as before, and
-        # the patch would look installed while doing nothing.
-        if not kwargs.get("executablePath"):
-            kwargs["executablePath"] = binary
+        if not kwargs.get("executable_path"):
+            kwargs["executable_path"] = binary
         return await original(self, *args, **kwargs)
 
     _bt.BrowserType.launch = launch

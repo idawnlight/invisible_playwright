@@ -70,7 +70,7 @@ from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import parse_qs, urlsplit
 
 from . import memprobe, wire
-from .dispatcher import Deferred, ProtocolException
+from .dispatcher import Deferred, ProtocolException, _iter_channel_guids
 from .server import (BrowserDispatcher, BrowserTypeDispatcher, JugglerServer,
                      LocalUtilsDispatcher, RefusingDispatcher, context_defaults_for)
 from .transport import _error_payload
@@ -84,17 +84,7 @@ DEFAULT_HOST = "127.0.0.1"
 
 def _channel_guids(value: Any, depth: int = 4):
     """The guids named inside a message's params (`{"guid": g}` channels)."""
-    if depth < 0:
-        return
-    if isinstance(value, dict):
-        if set(value) == {"guid"} and isinstance(value["guid"], str):
-            yield value["guid"]
-            return
-        for item in value.values():
-            yield from _channel_guids(item, depth - 1)
-    elif isinstance(value, (list, tuple)):
-        for item in value:
-            yield from _channel_guids(item, depth - 1)
+    yield from _iter_channel_guids(value)
 
 
 class RemoteClient:
@@ -174,12 +164,12 @@ class _SharedServer(JugglerServer):
         super().register(obj)
 
     def send_up(self, message: Dict) -> None:
-        if self.endpoint is not None:
-            self.endpoint.route(message)
+        with self._lock:
+            if self.endpoint is not None:
+                self.endpoint.route(message)
 
-    def unregister(self, obj: Any) -> None:
-        super().unregister(obj)
-        if obj.TYPE == "BrowserContext" and self.endpoint is not None:
+    def _after_context_disposed(self) -> None:
+        if self.endpoint is not None:
             self.endpoint.context_closed()
 
 
@@ -460,7 +450,15 @@ class RemoteEndpoint:
                 CURRENT_CLIENT.reset(token)
 
     def _answer(self, client: RemoteClient, message: Dict) -> None:
+        # Playwright 1.66+ sends `__waitInfo__` with an `id` as fire-and-forget
+        # (Connection registers no callback and raises if answered) and `__abort__`
+        # as an asynchronous cancellation notification.
+        if message.get("method") in ("__waitInfo__", "__abort__"):
+            return
         msg_id = message.get("id")
+        is_init = (message.get("guid") == self.server.root_guid
+                   and message.get("method") == "initialize")
+        allow = ("Playwright",) if is_init else ()
         try:
             result = self._dispatch(client, message)
         except Exception as failure:  # noqa: BLE001
@@ -472,17 +470,31 @@ class RemoteEndpoint:
                     if failure is not None:
                         self._reply_error(client, msg_id, failure)
                     else:
-                        self._reply(client, msg_id, value)
+                        self._commit_reply(client, msg_id, value,
+                                           allow_unregistered_guids=allow)
                 result.begin(done)
             else:
-                self._reply(client, msg_id, result)
+                self._commit_reply(client, msg_id, result,
+                                   allow_unregistered_guids=allow)
+
+    def _commit_reply(self, client: RemoteClient, msg_id: Any, result: Any, *,
+                      allow_unregistered_guids: Any = ()) -> None:
+        self.server.commit_reply(
+            result,
+            lambda value: self._reply(client, msg_id, value),
+            lambda err: self._reply_error(client, msg_id, err),
+            allow_unregistered_guids=allow_unregistered_guids,
+        )
 
     def _dispatch(self, client: RemoteClient, message: Dict) -> Any:
         guid = message.get("guid")
         method = message.get("method")
         if guid == self.server.root_guid and method == "initialize":
             return self._initialize(client)
-        obj = self.server._objects.get(guid)
+        if method == "__abort__":
+            return {}
+        with self.server._lock:
+            obj = self.server._objects.get(guid)
         owner = getattr(obj, "_owner", None)
         if obj is not None and owner is not None and owner is not client:
             raise ProtocolException(
@@ -510,20 +522,23 @@ class RemoteEndpoint:
     def _initialize(self, client: RemoteClient) -> Dict:
         """The announce a launched server makes to a client, to it alone and
         in the order that names nothing the client has not seen."""
-        client.initialized = True
-        for obj in (self.firefox, self.chromium, self.webkit, self.android,
-                    self.electron, self._utils(), self.browser):
-            parent = obj.parent.guid if obj.parent is not None else self.server.root_guid
-            client.post_message({"guid": parent, "method": "__create__",
-                                 "params": {"type": obj.TYPE, "guid": obj.guid,
-                                            "initializer": obj.initializer}})
-        client.post_message({"guid": self.server.root_guid, "method": "__create__",
-                             "params": {"type": "Playwright", "guid": "Playwright",
-                                        "initializer": self._playwright_initializer()}})
+        with self.server._lock:
+            for obj in (self.firefox, self.chromium, self.webkit, self.android,
+                        self.electron, self._utils(), self.browser):
+                parent = obj.parent.guid if obj.parent is not None else self.server.root_guid
+                client.post_message({"guid": parent, "method": "__create__",
+                                     "params": {"type": obj.TYPE, "guid": obj.guid,
+                                                "initializer": obj.initializer}})
+            client.post_message({"guid": self.server.root_guid, "method": "__create__",
+                                 "params": {"type": "Playwright", "guid": "Playwright",
+                                            "initializer": self._playwright_initializer()}})
+            client.initialized = True
         return {"playwright": {"guid": "Playwright"}}
 
     def _utils(self) -> Any:
-        for obj in list(self.server._objects.values()):
+        with self.server._lock:
+            objects = list(self.server._objects.values())
+        for obj in objects:
             if isinstance(obj, LocalUtilsDispatcher):
                 return obj
         raise ProtocolException("this server has no LocalUtils")
@@ -557,7 +572,8 @@ class RemoteEndpoint:
         log = getattr(failure, "log", None)
         if log:
             out["log"] = list(log)
-        client.post_message(out)
+        with self.server._lock:
+            client.post_message(out)
 
     # ── the server's messages, to whoever they are for ──────────────────────
     def route(self, message: Dict) -> None:
@@ -565,7 +581,8 @@ class RemoteEndpoint:
             client.post_message(message)
 
     def _owner_of(self, guid: Any) -> Any:
-        return getattr(self.server._objects.get(guid), "_owner", None)
+        with self.server._lock:
+            return getattr(self.server._objects.get(guid), "_owner", None)
 
     def _targets(self, message: Dict) -> List[RemoteClient]:
         params = message.get("params") or {}
@@ -588,7 +605,9 @@ class RemoteEndpoint:
 
     def _client_gone(self, client: RemoteClient) -> None:
         """A connection ended: its contexts end with it, the browser does not."""
-        for obj in list(self.server._objects.values()):
+        with self.server._lock:
+            objects = list(self.server._objects.values())
+        for obj in objects:
             if (getattr(obj, "_owner", None) is client
                     and obj.TYPE == "BrowserContext" and not obj.disposed):
                 try:

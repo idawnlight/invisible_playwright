@@ -23,6 +23,13 @@ from _browser_census import closes_with_the_test
 TOKEN = "fake-session-token"
 
 
+@pytest.fixture(autouse=True)
+def _clean_fake_token():
+    _reaped._reapers.pop(TOKEN, None)
+    yield
+    _reaped._reapers.pop(TOKEN, None)
+
+
 class _Files:
     """The session's directories as the launch sees them: what it removes is recorded. `base` is the test's own directory."""
 

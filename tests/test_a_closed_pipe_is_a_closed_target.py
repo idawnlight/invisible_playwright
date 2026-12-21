@@ -92,7 +92,7 @@ def test_a_closed_pipe_reaches_the_client_as_the_forks_closed_target():
     NAME of the class is what `parse_error` reads, so the connection's class
     has to be called exactly this."""
     from invisible_playwright._juggler.transport import _translate_exception
-    from invisible_playwright._pw._impl._errors import is_target_closed_error
+    from invisible_playwright._pw._impl.errors import is_target_closed_error
 
     translated = _translate_exception(TargetClosedError("the pipe is closed: "))
     assert is_target_closed_error(translated), type(translated)

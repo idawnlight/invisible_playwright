@@ -142,7 +142,7 @@ def test_the_fork_s_locator_asks_the_server_s_read_and_not_eval_on_selector_all(
     sends once; the fork asks for the read by name."""
     import asyncio
 
-    from invisible_playwright._pw._impl._locator import Locator
+    from invisible_playwright._pw._impl.locator import Locator
 
     asked = []
 

@@ -141,7 +141,7 @@ def _page_dispatcher(page):
     package takes.
     """
     impl = getattr(page, "_impl_obj", page)
-    server = impl._channel._connection._transport._server
+    server = impl._connection._transport._server
     pages = [o for o in server._objects.values()
              if getattr(o, "injected", None) is not None]
     assert pages, "no PageDispatcher: the in-process layout has changed"

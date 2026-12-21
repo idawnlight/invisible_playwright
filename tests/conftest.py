@@ -233,6 +233,28 @@ def _the_lab_declares_the_exit(request, tmp_path_factory):
 
 
 @pytest.fixture(autouse=True)
+def _check_pw_protocol_violations():
+    """When PW_CHECK_PROTOCOL=1 is active, fail any test whose outgoing client
+    messages violated the vendored Playwright protocol spec."""
+    try:
+        from invisible_playwright._pw._impl import _protocol_check
+    except Exception:
+        yield
+        return
+    if not _protocol_check.is_enabled():
+        yield
+        return
+    _protocol_check.take_violations()
+    yield
+    violations = _protocol_check.take_violations()
+    if violations:
+        pytest.fail(
+            "PW_CHECK_PROTOCOL=1 violations:\n  " + "\n  ".join(violations),
+            pytrace=False,
+        )
+
+
+@pytest.fixture(autouse=True)
 def _no_test_asks_the_world_where_it_leaves_from():
     """A test fails when the question of the exit reached a proxy of the tests that forwards for real.
 

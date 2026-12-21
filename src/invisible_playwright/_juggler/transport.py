@@ -49,14 +49,14 @@ import os
 import queue
 import threading
 import traceback
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Union
 
 from invisible_core._offloop import off_the_loop
-from invisible_playwright._pw._impl._helper import parse_error
-from invisible_playwright._pw._impl._transport import Transport
+from invisible_playwright._pw._impl.errors import parse_error
+from invisible_playwright._pw._impl.transport import Transport
 
 from . import wire
-from .dispatcher import Deferred
+from .dispatcher import Deferred, Server
 
 
 def _error_payload(failure: BaseException) -> Dict[str, str]:
@@ -86,7 +86,7 @@ def _translate_exception(failure: BaseException) -> BaseException:
     """A `_juggler`-side exception, reshaped into the fork's own class - the
     same translation `reply_error` puts on the wire, taken directly instead of
     round-tripping through a message."""
-    return parse_error(_error_payload(failure))
+    return parse_error({"error": _error_payload(failure)})
 
 
 class InProcessTransport(Transport):
@@ -133,9 +133,11 @@ class InProcessTransport(Transport):
         self.request_stop()
 
     async def run(self) -> None:
-        """⛔ Must not return until the transport is stopped: `Connection.run`
-        awaits this and treats its return as the connection ending."""
+        """⛔ Must not return until the transport is stopped and its worker
+        pool and shutdown thread have finished: `PlaywrightClient` awaits the
+        reader task's completion as the end of `stop()`."""
         await self._stopped_future
+        await off_the_loop(self._join_workers)
 
     def request_stop(self) -> None:
         """⛔ THE SERVER'S SHUTDOWN IS NOT RUN BY THE CALLER, and the caller is usually the user's event loop. `server.shutdown()` runs the
@@ -218,6 +220,11 @@ class InProcessTransport(Transport):
             if item is None:
                 return
             message = item
+            # Playwright 1.66+ sends `__waitInfo__` with an `id` as fire-and-forget
+            # (Connection registers no callback for it and raises if answered) and
+            # `__abort__` as an asynchronous cancellation notification.
+            if message.get("method") in ("__waitInfo__", "__abort__"):
+                continue
             try:
                 result = self._server.handle(message)
             except Exception as failure:
@@ -228,14 +235,25 @@ class InProcessTransport(Transport):
                     # works it out, the same way (`reply`/`reply_error` hand it to the loop with `call_soon_threadsafe`).
                     result.begin(self._reply_later(message.get("id")))
                 else:
-                    self.reply(message.get("id"), result)
+                    self._commit_reply(message.get("id"), result)
 
-    def _reply_later(self, msg_id: Optional[int]) -> Any:
+    def _commit_reply(self, msg_id: Optional[Union[int, str]], result: Any) -> None:
+        server = getattr(self, "_server", None)
+        if isinstance(server, Server):
+            server.commit_reply(
+                result,
+                lambda value: self.reply(msg_id, value),
+                lambda err: self.reply_error(msg_id, err),
+            )
+        else:
+            self.reply(msg_id, result)
+
+    def _reply_later(self, msg_id: Optional[Union[int, str]]) -> Any:
         def done(result: Any, failure: Optional[BaseException]) -> None:
             if failure is not None:
                 self.reply_error(msg_id, failure)
             else:
-                self.reply(msg_id, result)
+                self._commit_reply(msg_id, result)
         return done
 
     # ── what the server calls back ──────────────────────────────────────────
@@ -255,7 +273,7 @@ class InProcessTransport(Transport):
             # message arriving now has nobody left to read it.
             pass
 
-    def reply(self, msg_id: Optional[int], result: Any) -> None:
+    def reply(self, msg_id: Optional[Union[int, str]], result: Any) -> None:
         if msg_id is None:
             return
         out: Dict[str, Any] = {"id": msg_id}
@@ -263,7 +281,7 @@ class InProcessTransport(Transport):
             out["result"] = result
         self.emit_message(out)
 
-    def reply_error(self, msg_id: Optional[int], failure: BaseException) -> None:
+    def reply_error(self, msg_id: Optional[Union[int, str]], failure: BaseException) -> None:
         """⛔ The shape matters: `Connection.dispatch` reads
         `msg["error"]["error"]["message"]`, and a flatter error is silently
         turned into a generic one, which is how a precise server-side reason
@@ -282,7 +300,12 @@ class InProcessTransport(Transport):
         log = getattr(failure, "log", None)
         if log:
             out["log"] = list(log)
-        self.emit_message(out)
+        server = getattr(self, "_server", None)
+        if isinstance(server, Server):
+            with server._lock:
+                self.emit_message(out)
+        else:
+            self.emit_message(out)
 
 class JsonWireTransport(InProcessTransport):
     """`InProcessTransport` with the wire between the two ends: every message crosses as the

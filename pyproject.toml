@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "invisible_playwright"
-version = "0.64.0"
+version = "0.65.0"
 description = "Playwright wrapper for patched Firefox and Chromium with deterministic stealth profiles."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -50,7 +50,7 @@ dependencies = [
     #
     # Install both repositories at the Git refs in docs/installation.md.
     # The version constraint also lets pip check detect an incompatible core.
-    "invisible_core==162.88.0",
+    "invisible_core==162.89.0",
     # ⛔ playwright is NO LONGER a dependency: since the full fork, the Python
     # client lives in src/invisible_playwright/_pw/ and its server in
     # src/invisible_playwright/_juggler/ (no Node driver). Reintroducing it would not visibly
@@ -77,29 +77,17 @@ dependencies = [
     # exception, a killed runner - so an optional reaper would be absent on
     # precisely the machines that need it, and absent silently.
     "psutil>=5.9",
-    # ⛔ THESE WERE TRANSITIVE DEPENDENCIES OF `playwright`, and removing that
-    # made them disappear with it. The client vendored in `_pw/` still imports
-    # them - `pyee` for the event emitters, `greenlet` for the sync API - so
-    # this package must now declare them itself: whoever vendors something
-    # inherits the dependencies of what it vendored.
-    #
-    # Measured on 2026-08-26, not inferred: wheel 0.7.3 would install and
-    # then `import invisible_playwright` would die with `No module named
-    # 'pyee'`. It was not visible in CI because the e2e job still runs `pip
-    # install playwright` for the sole purpose of `install-deps`, and that
-    # command pulled them back in through the service door. It is the same
-    # class as issue #14: it installs, and it only breaks for the user.
-    #
-    # The ranges are the ones playwright 1.61 declared, so as not to invent
-    # a constraint different from the one the client was actually tested
-    # against.
-    "pyee>=13,<14",
+    # ⛔ THIS WAS A TRANSITIVE DEPENDENCY OF `playwright`, and removing that
+    # made it disappear with it. The client vendored in `_pw/` (Playwright 1.66.1)
+    # dropped `pyee` in favour of its own event emitter, and still imports
+    # `greenlet` for the sync API, so this package declares the exact range
+    # Playwright 1.66.1 declares.
     "greenlet>=3.1.1,<4.0.0",
 ]
 
 [project.optional-dependencies]
 remote = ["websockets>=13"]
-dev = ["websockets>=13", "aioquic>=1.2", "pytest>=7", "build>=1", "ruff>=0.6", "pytest-timeout>=2", "pytest-xdist>=3", "playwright==1.61.0", "cryptography>=41", "h2>=4,<5"]
+dev = ["websockets>=13", "aioquic>=1.2", "pytest>=7", "build>=1", "ruff>=0.6", "pytest-timeout>=2", "pytest-xdist>=3", "playwright==1.66.1", "cryptography>=41", "h2>=4,<5"]
 
 [tool.pytest.ini_options]
 markers = [

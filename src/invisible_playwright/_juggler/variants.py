@@ -44,6 +44,15 @@ What each 1.62 addition becomes here:
     must not be failed for that.
   * `Frame.drop`: already answered by `FrameDispatcher.op_drop`, which refuses
     it with its own reason (the engine has no command for it).
+
+What each 1.66 addition becomes here:
+
+  * `includeShadow` on `Frame.content`: REFUSED when truthy (our content read
+    returns the document outerHTML without serialising shadow roots).
+  * `opfs` on `storageState`, `setStorageState` and a context's `storageState`:
+    REFUSED when requested or provided; `False`, `None` and empty lists pass.
+  * `background` on `BrowserContext.newPage`: accepted and ignored on purpose.
+  * `dialogClosed` on `BrowserContext.updateSubscription`: accepted by `op_noop`.
 """
 from __future__ import annotations
 
@@ -94,4 +103,14 @@ def to_internal(method: Optional[str], params: Dict, metadata: Dict) -> Dict:
                 isinstance(state, dict) and _present(state.get("credentials"))):
             _refuse("virtual credentials in a storage state are not available: "
                     "WebAuthn is outside the perimeter this package covers")
+        origins = state.get("origins") if isinstance(state, dict) else None
+        has_opfs_origin = isinstance(origins, list) and any(
+            isinstance(o, dict) and _present(o.get("opfs")) for o in origins
+        )
+        if _present(out.get("opfs")) or has_opfs_origin:
+            _refuse("OPFS in a storage state is not available: "
+                    "origin private file system export/import is not implemented")
+    if method == "content" and _present(out.get("includeShadow")):
+        _refuse("content(include_shadow=True) is not available: "
+                "shadow DOM serialisation is not implemented")
     return out

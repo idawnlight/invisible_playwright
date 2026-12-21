@@ -19,17 +19,18 @@ web automation that is ever-green, capable, reliable and fast.
 """
 
 from typing import Any, Optional, Union, overload
+
 import invisible_playwright._pw as playwright
 
 import invisible_playwright._pw._impl._api_structures
 import invisible_playwright._pw._impl._errors
 import invisible_playwright._pw._impl._form_data
 import invisible_playwright._pw.sync_api._generated
-from invisible_playwright._pw._impl._assertions import (
+from invisible_playwright._pw._impl._api_classes import (
     APIResponseAssertions as APIResponseAssertionsImpl,
 )
-from invisible_playwright._pw._impl._assertions import LocatorAssertions as LocatorAssertionsImpl
-from invisible_playwright._pw._impl._assertions import PageAssertions as PageAssertionsImpl
+from invisible_playwright._pw._impl._api_classes import LocatorAssertions as LocatorAssertionsImpl
+from invisible_playwright._pw._impl._api_classes import PageAssertions as PageAssertionsImpl
 from invisible_playwright._pw.sync_api._context_manager import PlaywrightContextManager
 from invisible_playwright._pw.sync_api._generated import (
     APIRequest,
@@ -69,6 +70,7 @@ from invisible_playwright._pw.sync_api._generated import (
 
 ChromiumBrowserContext = BrowserContext
 
+ConnectLaunchOptions = playwright._impl._api_structures.ConnectLaunchOptions
 Cookie = playwright._impl._api_structures.Cookie
 FilePayload = playwright._impl._api_structures.FilePayload
 FormData = playwright._impl._form_data.FormData
@@ -82,6 +84,7 @@ PdfMargins = playwright._impl._api_structures.PdfMargins
 Position = playwright._impl._api_structures.Position
 ProxySettings = playwright._impl._api_structures.ProxySettings
 ResourceTiming = playwright._impl._api_structures.ResourceTiming
+ScreencastActionStyle = playwright._impl._api_structures.ScreencastActionStyle
 ScreencastFrame = playwright._impl._api_structures.ScreencastFrame
 ScreencastSize = playwright._impl._api_structures.ScreencastSize
 SourceLocation = playwright._impl._api_structures.SourceLocation
@@ -89,6 +92,8 @@ StorageState = playwright._impl._api_structures.StorageState
 StorageStateCookie = playwright._impl._api_structures.StorageStateCookie
 ViewportSize = playwright._impl._api_structures.ViewportSize
 VirtualCredential = playwright._impl._api_structures.VirtualCredential
+WebMCPTool = playwright._impl._api_structures.WebMCPTool
+WebMCPToolAnnotations = playwright._impl._api_structures.WebMCPToolAnnotations
 
 Error = playwright._impl._errors.Error
 TimeoutError = playwright._impl._errors.TimeoutError
@@ -216,6 +221,7 @@ __all__ = [
     "CDPSession",
     "ChromiumBrowserContext",
     "ConsoleMessage",
+    "ConnectLaunchOptions",
     "Cookie",
     "Dialog",
     "Download",
@@ -244,6 +250,7 @@ __all__ = [
     "ResourceTiming",
     "Response",
     "Route",
+    "ScreencastActionStyle",
     "ScreencastFrame",
     "ScreencastSize",
     "Selectors",
@@ -257,6 +264,8 @@ __all__ = [
     "ViewportSize",
     "VirtualCredential",
     "WebError",
+    "WebMCPTool",
+    "WebMCPToolAnnotations",
     "WebSocket",
     "WebSocketRoute",
     "Worker",

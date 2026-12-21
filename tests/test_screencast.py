@@ -65,8 +65,10 @@ def _bare_page(conn):
     page = object.__new__(PageDispatcher)
     page.server = server
     page.guid = "page@1"
+    page.parent = None
     page.session = "session-1"
     page.disposed = False
+    server.register(page)
     page._screencast_id = None
     page._screencast_lock = threading.Lock()
     page._screencast_starting = False
@@ -268,7 +270,7 @@ def test_the_rate_reaches_the_engine_from_the_public_api():
 
     from invisible_playwright._pw.async_api._generated import Screencast as A
     from invisible_playwright._pw.sync_api._generated import Screencast as S
-    from invisible_playwright._pw._impl._screencast import Screencast as Impl
+    from invisible_playwright._pw._impl.screencast import Screencast as Impl
 
     for cls, what in ((A, "async"), (S, "sync"), (Impl, "impl")):
         assert "fps" in inspect.signature(cls.start).parameters, (
@@ -288,7 +290,7 @@ def test_the_rate_reaches_the_engine_from_the_public_api():
         dropped = [name for name in inspect.signature(cls.start).parameters
                    if name not in ("self",)
                    and ("%s=%s" % (name, name)) not in tail
-                   and ("onFrame=self._wrap_handler(%s)" % name) not in tail]
+                   and ("on_frame=self._wrap_handler(%s)" % name) not in tail]
         assert not dropped, (
             "%s screencast.start() declares parameters it never passes on, so "
             "a caller setting them changes nothing: %s" % (what, dropped))

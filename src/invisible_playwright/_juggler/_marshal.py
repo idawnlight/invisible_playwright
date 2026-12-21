@@ -295,6 +295,16 @@ def _location(raw) -> Dict:
     falls back only on a missing KEY, so a null here becomes an AttributeError
     somewhere else entirely."""
     raw = raw or {}
-    return {"url": raw.get("url") or "",
-            "lineNumber": raw.get("lineNumber") or raw.get("line") or 0,
-            "columnNumber": raw.get("columnNumber") or raw.get("column") or 0}
+    return {"url": str(raw.get("url") or ""),
+            "lineNumber": int(raw.get("lineNumber") or raw.get("line") or 0),
+            "columnNumber": int(raw.get("columnNumber") or raw.get("column") or 0)}
+
+
+def _error_location(raw) -> Dict:
+    """PageError / WebError location: `{url, line, column}` as Playwright 1.66+
+    validates `BrowserContextPageErrorEvent` (distinct from console messages,
+    which use `lineNumber` / `columnNumber`)."""
+    raw = raw or {}
+    return {"url": str(raw.get("url") or ""),
+            "line": int(raw.get("line") or raw.get("lineNumber") or 0),
+            "column": int(raw.get("column") or raw.get("columnNumber") or 0)}

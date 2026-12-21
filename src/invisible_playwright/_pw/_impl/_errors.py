@@ -12,15 +12,30 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# These are types that we use in the API. They are public and are a part of the
-# stable API.
+"""The public error classes of the API: Error, TimeoutError and TargetClosedError.
+
+The generated API and the playwright.async_api and playwright.sync_api packages
+export them from here. The client raises them through errors.py, the port of
+packages/playwright-core/src/client/errors.ts.
+"""
+
+import sys
+from typing import Any, List, Optional, Tuple, Type
 
 
-from typing import Any, List, Optional
-
-
-def is_target_closed_error(error: Exception) -> bool:
-    return isinstance(error, TargetClosedError)
+def listener_error_types() -> Tuple[Type[BaseException], ...]:
+    """Errors to forward from listeners, including pytest's supported outcomes."""
+    # Do not import pytest in applications that do not use it. Look it up at the
+    # catch site so importing pytest after Playwright also works.
+    pytest = sys.modules.get("pytest")
+    if pytest is None:
+        return (Exception,)
+    return (
+        Exception,
+        pytest.fail.Exception,
+        pytest.skip.Exception,
+        pytest.xfail.Exception,
+    )
 
 
 class Error(Exception):
@@ -52,13 +67,3 @@ class TimeoutError(Error):
 class TargetClosedError(Error):
     def __init__(self, message: str = None) -> None:
         super().__init__(message or "Target page, context or browser has been closed")
-
-
-def rewrite_error(error: Exception, message: str) -> Exception:
-    rewritten_exc = type(error)(message)
-    if isinstance(rewritten_exc, Error) and isinstance(error, Error):
-        rewritten_exc._name = error.name
-        rewritten_exc._stack = error.stack
-        rewritten_exc._details = error._details
-        rewritten_exc._log = error._log
-    return rewritten_exc

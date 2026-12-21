@@ -63,6 +63,7 @@ GONE = [
     "src/invisible_playwright/_driver",
     "src/invisible_playwright/_node.py",
     "src/invisible_playwright/_pw/_impl/_driver.py",
+    "src/invisible_playwright/_pw/_impl/driver.py",
 ]
 
 

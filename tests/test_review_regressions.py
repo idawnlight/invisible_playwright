@@ -168,7 +168,7 @@ def test_download_failure_wakes_immediately_when_context_releases_artifact():
     t.join(timeout=2.0)
 
     assert not t.is_alive(), "op_failure() stayed blocked after artifact was released"
-    assert result == [{"value": "canceled"}]
+    assert result == [{"error": "canceled"}]
     assert "dl-close-first" not in artifacts
 
     # A late duplicate callback does not overwrite or crash.
@@ -182,13 +182,13 @@ def test_download_failure_preserves_result_when_finished_before_release_and_igno
     art.report_finished("ignored-second")
     art.disposed = True
     art.released()
-    assert art.op_failure({}) == {"value": "disk-full"}
+    assert art.op_failure({}) == {"error": "disk-full"}
 
     ok_art, _ = _make_artifact("dl-ok-first")
     ok_art.report_finished(None)
     ok_art.disposed = True
     ok_art.released()
-    assert ok_art.op_failure({}) == {"value": None}
+    assert ok_art.op_failure({}) == {"error": None}
 
 
 # ---------------------------------------------------------------------------

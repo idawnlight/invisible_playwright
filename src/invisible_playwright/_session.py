@@ -30,7 +30,7 @@ from ._engine import resolve_executable
 from ._juggler.server import (COMPOSED_PREF, MOTION_BUDGET_PREF, POINTER_PREF, SESSION_SEED_PREF, UDP_EXIT_PREF, UDP_STUN_PREF,
                               declared_viewport, merged_context_kwargs)
 from pathlib import Path
-from typing import Any, Dict, NamedTuple, Optional
+from typing import Any, Dict, NamedTuple, Optional, Union
 
 from invisible_core import compose_session_prefs, context_geometry, make_virtual_display
 from invisible_core.launch import (FontManifestMismatch,
@@ -125,17 +125,35 @@ def udp_stun_list(servers: Optional[Any]) -> Optional[list]:
     return ["%s:%d" % server for server in stun_servers(servers)]
 
 
+def _is_explicit_tag(value: Any) -> bool:
+    """Whether a caller-supplied timezone or language tag is explicit (neither empty nor 'auto')."""
+    if not isinstance(value, str):
+        return value is not None
+    norm = value.strip().lower()
+    return bool(norm and norm != "auto")
+
+
 def session_geo(timezone: str, proxy: Optional[Dict[str, str]], locale: Any,
-                seed: Optional[int] = None):
+                seed: Optional[int] = None, *,
+                verify: Union[bool, str] = True,
+                probe_egress: bool = True):
     """`invisible_core.prepare_session_geo`, the one network step of composing a
     session (the egress IP). One name, so a hermetic test replaces it alone.
     The seed places the session on the map (the declared position)."""
     from invisible_core import prepare_session_geo
-    return prepare_session_geo(timezone, proxy, locale, seed=seed)
+    extra: Dict[str, Any] = {}
+    if verify is not True:
+        extra["verify"] = verify
+    if not probe_egress:
+        extra["probe_egress"] = False
+    return prepare_session_geo(timezone, proxy, locale, seed=seed, **extra)
 
 
 def default_session(executable: Optional[str] = None,
-                    proxy: Optional[Dict[str, str]] = None) -> "tuple[Dict[str, Any], Dict[str, str]]":
+                    proxy: Optional[Dict[str, str]] = None,
+                    timezone: str = "",
+                    locale: Any = "auto",
+                    ignore_https_errors: bool = False) -> "tuple[Dict[str, Any], Dict[str, str]]":
     """The session `InvisiblePlaywright()` composes with the server's defaults (a new
     seed, the launch's proxy, locale "auto", humanize off: the default of `launch_server`, the
     other entry that is a server), as (prefs, the variables of its environment).
@@ -144,9 +162,16 @@ def default_session(executable: Optional[str] = None,
     empty one: the font manifest, the WebRTC declaration, the display backend.
     What `server.session_for_launch` gives a launch that names no session."""
     from .launcher import InvisiblePlaywright
-    session = InvisiblePlaywright(binary_path=executable, humanize=False, proxy=proxy or None)
+    session = InvisiblePlaywright(
+        binary_path=executable, humanize=False, proxy=proxy or None,
+        timezone=timezone or "", locale=locale or "auto")
+    geo_kwargs: Dict[str, Any] = {}
+    if ignore_https_errors:
+        geo_kwargs["verify"] = False
+    if _is_explicit_tag(session._timezone) and _is_explicit_tag(session._locale_requested):
+        geo_kwargs["probe_egress"] = False
     geo = session_geo(session._timezone, session._proxy, session._locale_requested,
-                      seed=session.seed)
+                      seed=session.seed, **geo_kwargs)
     session._timezone, session._locale = geo.timezone, geo.locale
     session._udp_exit = geo.udp_exit
     session._geolocation = geo.geolocation_override()
@@ -303,6 +328,7 @@ def build_prefs(
         virtual_display=virtual_display,
         humanize=False,
         show_cursor=show_cursor,
+        survive_hard_kill=True,
         # None (the caller did not say) writes nothing in the core; False / True are declarations.
         preload_newtab=preload_newtab,
     ).prefs

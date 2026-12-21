@@ -235,8 +235,11 @@ def _session_for_page(page: Any) -> Optional[Dict[str, Any]]:
 
 
 def _page_of_mouse(mouse: Any) -> Optional[Any]:
-    # A Mouse holds the page's own protocol channel, and a channel knows the
-    # object it belongs to. That is the only back-reference there is.
+    # In Playwright 1.66+, Mouse holds its Page directly (`_page`); keep the
+    # `_channel._object` fallback for legacy mocks/tests.
+    page = getattr(mouse, "_page", None)
+    if page is not None:
+        return page
     channel = getattr(mouse, "_channel", None)
     return getattr(channel, "_object", None) if channel is not None else None
 
@@ -253,8 +256,13 @@ def _wrap_mouse_move(original: Callable[..., Any]) -> Callable[..., Any]:
         if steps is None or steps <= 1:
             page = _page_of_mouse(self)
             if page is not None and _session_for_page(page) is not None:
-                await self._channel.send(
-                    "mouseMove", None, {"x": x, "y": y, "humanise": True})
+                channel = getattr(page, "_channel", None) or getattr(self, "_channel", None)
+                if hasattr(channel, "mouseMove"):
+                    await channel.mouseMove(
+                        x=x, y=y, steps=None, humanise=True, timeout=0)
+                else:
+                    await channel.send(
+                        "mouseMove", None, {"x": x, "y": y, "humanise": True})
                 return None
         return await original(self, x, y, steps=steps)
 
@@ -270,7 +278,7 @@ def _ensure_patched() -> bool:
     if _PATCH_STATE is not None:
         return _PATCH_STATE
     try:
-        from invisible_playwright._pw._impl._input import Mouse
+        from invisible_playwright._pw._impl.input import Mouse
 
         move = Mouse.move
         if not getattr(move, _MARKER, False):

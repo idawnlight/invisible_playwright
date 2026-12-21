@@ -43,6 +43,12 @@ DELIBERATE_VS_PUBLIC_API = {
     # and composes a session for a launch that does not carry it; the public API
     # returns prefs for a caller's own launch, which has no such server.
     "invisible.server.composed",
+    # Managed browser profiles (including persistent profiles) can be hard-killed
+    # on teardown or rapid relaunch; match `build_launch_plan`
+    # (`survive_hard_kill=True`) so Firefox does not enter Safe Mode or restore
+    # crashed tabs on relaunch.
+    "toolkit.startup.max_resumed_crashes",
+    "browser.sessionstore.resume_from_crash",
 }
 
 

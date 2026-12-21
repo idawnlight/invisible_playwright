@@ -94,8 +94,8 @@ def test_both_transports_reach_the_click_through_the_same_operation():
     routes that one name to the one function that draws the stroke."""
     assert PageDispatcher.METHODS["mouseClick"] == "op_mouse_click"
     import inspect
-    from invisible_playwright._pw._impl import _input
-    assert '"mouseClick"' in inspect.getsource(_input)
+    from invisible_playwright._pw._impl import input as _input
+    assert "mouseClick(" in inspect.getsource(_input)
 
 
 def test_the_pointer_stands_on_the_point_after_the_click(clock):

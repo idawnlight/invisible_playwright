@@ -1,6 +1,6 @@
 # Playwright's Python client, vendored
 
-A modified copy of `playwright` **1.61.0** (`_impl`, `sync_api`, `async_api`),
+A modified copy of `playwright` **1.66.1** (`_impl`, `sync_api`, `async_api`),
 Apache-2.0 (`LICENSE` in this folder). The namespace is
 `invisible_playwright._pw` instead of `playwright`, so it never collides with a
 stock `playwright` installed alongside it. What answers this client is the
@@ -21,16 +21,20 @@ also where the repository's English gate reads it.
 
 | file | what changed |
 |---|---|
-| `_impl/_browser.py` | the numbers of the pages the script asks for, 0, 1, 2, in the order of the calls, reserved before the first `await`; the only counter of them |
-| `_impl/_browser_context.py` | each page the script asks for carries its number in the session, reserved on the client at the moment of the call, where the order of the calls exists |
-| `_impl/_playwright.py` | asking for `webkit` raises a `ValueError` that says it was removed, not disabled (`chromium` and `firefox` are active) |
-| `sync_api/_generated.py`, `async_api/_generated.py` | the `webkit` property raises `NotImplementedError` with the same explanation, instead of an `AttributeError` |
-| `sync_api/_context_manager.py`, `async_api/_context_manager.py` | the transport comes from `make_transport` (the in-process server) |
+| `__main__.py` | prints an explanation to stderr and exits with code 2 (no Node driver subprocess) |
+| `_impl/transport.py` | removes `PipeTransport` and `_driver.py`; keeps `Transport` ABC as the seam for `InProcessTransport` |
+| `_impl/out_of_process.py` | wires `PlaywrightClient` to `invisible_playwright._juggler.transport.make_transport` instead of `PipeTransport` |
+| `_impl/browser.py` | reserves deterministic page numbers (0, 1, 2, ...) at call time before the first `await` |
+| `_impl/browser_context.py` | attaches the client-reserved `pageNumber` to `newPage` requests and preserves the client-side dialog auto-answer note |
+| `_impl/playwright.py` | keeps Firefox and Chromium active and refuses `webkit` with a `ValueError` |
+| `_impl/frame.py`, `_impl/page.py`, `_impl/locator.py` | preserves `isolated` on `evaluate` / `evaluate_handle`, public `evaluate_read`, and repeatable `readAll` for `Locator.all_inner_texts` / `all_text_contents` |
+| `_impl/protocol/validator.py`, `_impl/protocol_channels.py`, `_impl/_protocol.py` | declares the fork wire extensions (`pageNumber`, `isolated`, `repeatable`, `readAll`, `humanise`) so strict protocol validation accepts them |
+| `sync_api/_generated.py`, `async_api/_generated.py` | exposes `isolated` and `evaluate_read` on `Page` / `Frame`, and raises `NotImplementedError` on `Playwright.webkit` |
 
 Everything else is upstream, byte for byte.
 
 ## Regenerating
 
-`playwright==1.61.0` stays among the **development** dependencies on purpose: it is
+`playwright==1.66.1` stays among the **development** dependencies on purpose: it is
 the source this folder is regenerated from, and the reference it is compared
 against. The changes above are re-applied by their markers.

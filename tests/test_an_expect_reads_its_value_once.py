@@ -20,9 +20,9 @@ import asyncio
 
 import pytest
 
-from invisible_playwright._pw._impl._assertions import AssertionsBase
-from invisible_playwright._pw._impl._errors import Error
-from invisible_playwright._pw._impl._frame import Frame
+from invisible_playwright._pw._impl.assertions import AssertionsBase
+from invisible_playwright._pw._impl.errors import Error
+from invisible_playwright._pw._impl.frame import Frame
 
 
 class _FailingChannel:
@@ -31,7 +31,7 @@ class _FailingChannel:
     def __init__(self, received_wire):
         self.received_wire = received_wire
 
-    async def send(self, method, timeout, params, title=None):
+    async def expect(self, **kwargs):
         error = Error("expect failed")
         error._details = {"received": {"value": self.received_wire}}
         error._log = []
@@ -42,6 +42,9 @@ class _Frame:
     def __init__(self, received_wire):
         self._channel = _FailingChannel(received_wire)
         self._timeout = None
+
+    def _wrap_api_call(self, func, options=None):
+        return func(None)
 
 
 class _Locator:

@@ -7,15 +7,15 @@ nav_order: 1
 
 # Installation
 
-This guide installs `invisible_playwright 0.64.0` and `invisible_core 162.88.0`
-(tags `v0.64.0` and `v162.88.0`), supporting both native stealth engines out of
+This guide installs `invisible_playwright 0.65.0` and `invisible_core 162.89.0`
+(tags `v0.65.0` and `v162.89.0`), supporting both native stealth engines out of
 the box:
 
 - **Firefox 162.0.1** (`backend="firefox"`, default) from
-  [`firefox-162.0.1-r1`](https://github.com/idawnlight/firefox_antidetect_patch/releases/tag/firefox-162.0.1-r1)
+  [`firefox-162.0.1-r2`](https://github.com/idawnlight/firefox_antidetect_patch/releases/tag/firefox-162.0.1-r2)
   (~281 MB compressed)
-- **Chromium 159.0.8154.107** (`backend="chromium"`) from
-  [`chromium-159.0.8154.107-r1`](https://github.com/idawnlight/chromium_antidetect_patch/releases/tag/chromium-159.0.8154.107-r1)
+- **Chromium 159.0.8154.112** (`backend="chromium"`) from
+  [`chromium-159.0.8154.112-r1`](https://github.com/idawnlight/chromium_antidetect_patch/releases/tag/chromium-159.0.8154.112-r1)
   (~185 MB compressed)
 
 Supported platforms: **Linux x86_64**. Use Python **3.11 or newer** and Git.
@@ -53,11 +53,11 @@ python3 -m venv .venv
 . .venv/bin/activate
 python -m pip install --upgrade pip
 python -m pip install \
-  "invisible-core @ git+https://github.com/idawnlight/invisible_core.git@v162.88.0" \
-  "invisible-playwright @ git+https://github.com/idawnlight/invisible_playwright.git@v0.64.0"
+  "invisible-core @ git+https://github.com/idawnlight/invisible_core.git@v162.89.0" \
+  "invisible-playwright @ git+https://github.com/idawnlight/invisible_playwright.git@v0.65.0"
 ```
 
-The wrapper requires `invisible-core==162.88.0`; supplying both references
+The wrapper requires `invisible-core==162.89.0`; supplying both references
 selects the exact paired core directly. Add `[remote]` to `invisible-playwright`
 (or `pip install "websockets>=13"`) if you plan to serve a browser over
 WebSocket with `launch_server()`. The Playwright Python client is bundled
@@ -96,7 +96,7 @@ image build):
 # Prefetch Firefox 162.0.1 (default backend)
 python -m invisible_playwright fetch
 
-# Prefetch Chromium 159.0.8154.107
+# Prefetch Chromium 159.0.8154.112
 INVPW_BACKEND=chromium python -m invisible_playwright fetch
 ```
 
@@ -112,7 +112,7 @@ python -m pip check
 ```
 
 `version` prints the wrapper and core versions, both sealed engine releases
-(`firefox-162.0.1-r1` and `chromium-159.0.8154.107-r1`), and both cache roots:
+(`firefox-162.0.1-r2` and `chromium-159.0.8154.112-r1`), and both cache roots:
 
 - Firefox cache root: `INVISIBLE_PLAYWRIGHT_CACHE_DIR` (defaults to
   `~/.cache/invisible-playwright`)
@@ -151,12 +151,12 @@ the browser release archives, and install without network access:
 
 ```bash
 python -m pip wheel --wheel-dir wheelhouse \
-  "invisible-core @ git+https://github.com/idawnlight/invisible_core.git@v162.88.0" \
-  "invisible-playwright @ git+https://github.com/idawnlight/invisible_playwright.git@v0.64.0"
+  "invisible-core @ git+https://github.com/idawnlight/invisible_core.git@v162.89.0" \
+  "invisible-playwright @ git+https://github.com/idawnlight/invisible_playwright.git@v0.65.0"
 
 # On the offline target machine:
 python -m pip install --no-index --find-links wheelhouse \
-  invisible-core==162.88.0 invisible-playwright==0.64.0
+  invisible-core==162.89.0 invisible-playwright==0.65.0
 ```
 
 ## Update

@@ -35,7 +35,7 @@ from __future__ import annotations
 import re
 from typing import Any, Callable, Dict, List, Optional
 
-from .dispatcher import ProtocolException
+from .dispatcher import ProtocolException, TargetClosedError
 
 #: The text stock throws, node side.
 NOT_IN_THE_CONTEXT = "JSHandles can be evaluated only in the context they were created!"
@@ -328,7 +328,7 @@ class Argument:
         missing = ProtocolException("%s.handles[%d]: no object with guid %s" % (self.what, index, guid))
         try:
             handle = self.lookup(guid) if self.lookup is not None else None
-        except ProtocolException:
+        except (ProtocolException, TargetClosedError):
             handle = None
         if handle is None or getattr(handle, "disposed", False):
             raise missing

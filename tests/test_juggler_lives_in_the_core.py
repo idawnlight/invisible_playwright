@@ -29,7 +29,8 @@ def _core_modules() -> set:
 
 def test_no_module_of_the_core_juggler_is_copied_here():
     mine = {p.name for p in _PKG.rglob("*") if p.suffix in (".py", ".js")
-            and "__pycache__" not in p.parts}
+            and "__pycache__" not in p.parts
+            and "_pw" not in p.relative_to(_PKG).parts}
     copied = sorted(mine & _core_modules())
     assert not copied, (
         "these files have the name of a module of invisible_core.juggler, the one "

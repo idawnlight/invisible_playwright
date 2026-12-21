@@ -53,7 +53,7 @@ def _serve():
 
 
 def capture(binary: str, out: pathlib.Path) -> int:
-    from invisible_playwright._pw._impl import _transport as T
+    from invisible_playwright._pw._impl import transport as T
 
     trace: list = []
 
@@ -115,22 +115,14 @@ def capture(binary: str, out: pathlib.Path) -> int:
 
     real_dispatch_setter = None
 
-    from invisible_playwright._pw._impl._connection import Connection
-    real_conn_init = Connection.__init__
+    from invisible_playwright._pw._impl.connection import Connection
+    real_dispatch = Connection.dispatch
 
-    def conn_init(self, dispatcher_fiber, object_factory, transport, loop,
-                  local_utils=None):
-        real_conn_init(self, dispatcher_fiber, object_factory, transport, loop,
-                       local_utils)
-        inner = transport.on_message
+    def dispatch(self, msg):
+        trace.append({"dir": "recv", "msg": msg})
+        return real_dispatch(self, msg)
 
-        def on_message(msg):
-            trace.append({"dir": "recv", "msg": msg})
-            inner(msg)
-
-        transport.on_message = on_message
-
-    Connection.__init__ = conn_init
+    Connection.dispatch = dispatch
 
     srv = socketserver.TCPServer(("127.0.0.1", 0), _serve())
     threading.Thread(target=srv.serve_forever, daemon=True).start()

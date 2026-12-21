@@ -461,21 +461,24 @@ def test_the_decoder_declaration_holds_the_text_of_stock_s_parse_function(page, 
     declaration = _decoder_declaration(page, engine)
     lines = _lines_of(declaration)
     import invisible_core
-    sources = [Path(invisible_core.__file__).parent / "juggler" / "injected.js"]
+    injected_path = Path(invisible_core.__file__).parent / "juggler" / "injected.js"
+    assert injected_path.exists(), "the core's injected.js could not be read"
+    injected_text = injected_path.read_text(encoding="utf-8")
+    for pattern in PIECES:
+        assert _contains(lines, _piece(injected_text, pattern)), "injected.js: %s is not in the decoder" % pattern
     try:
         import playwright
-        sources.append(Path(playwright.__file__).parent / "driver" / "package" / "lib" / "coreBundle.js")
+        bundle_path = Path(playwright.__file__).parent / "driver" / "package" / "lib" / "coreBundle.js"
     except ImportError:
-        pass
-    seen = 0
-    for path in sources:
-        if not path.exists():
-            continue
-        text = path.read_text(encoding="utf-8")
-        for pattern in PIECES:
-            assert _contains(lines, _piece(text, pattern)), "%s: %s is not in the decoder" % (path.name, pattern)
-        seen += 1
-    assert seen >= 1, "neither the core's injected.js nor the stock bundle could be read"
+        bundle_path = None
+    if bundle_path is not None and bundle_path.exists():
+        bundle_text = bundle_path.read_text(encoding="utf-8")
+        # Playwright 1.66 switched its internal Node-to-page parseEvaluationResultValue
+        # helper to compact array-tagged tuples (`["a", ...]`), while our server and
+        # `injected.js` decode object-tagged protocol specs; keep typed-array decoders
+        # pinned verbatim against the installed bundle too.
+        for pattern in PIECES[:2]:
+            assert _contains(lines, _piece(bundle_text, pattern)), "coreBundle.js: %s is not in the decoder" % pattern
     assert re.match(r"\(spec, \.\.\.handles\) =>", declaration.strip()), declaration[:60]
     assert lines[-2:] == ["return parseEvaluationResultValue(spec, handles);", "}"], lines[-3:]
 
@@ -658,13 +661,13 @@ def _installed_bundle():
 
 
 def _validator_tags():
-    """The keys of `scheme.SerializedValue = tObject({...})` in the bundle: what the node side of stock accepts of a value, read at brace depth 0."""
+    """The keys of `scheme.SerializedValue = tObject({...}[, {...}])` in the bundle: what the node side of stock accepts of a value, read at brace depth 1."""
     text = _installed_bundle()
-    start = text.find("scheme.SerializedValue = tObject({")
-    assert start >= 0, "the bundle has no `scheme.SerializedValue = tObject({...})`: the validator moved, the test must follow it"
-    body_start = start + len("scheme.SerializedValue = tObject({")
+    start = text.find("scheme.SerializedValue = tObject(")
+    assert start >= 0, "the bundle has no `scheme.SerializedValue = tObject(...)`: the validator moved, the test must follow it"
+    pos = start + len("scheme.SerializedValue = tObject(")
     depth, keys = 0, []
-    for token in re.finditer(r"[{(\[]|[})\]]|\b(\w+):", text[body_start:]):
+    for token in re.finditer(r"[{(\[]|[})\]]|\b(\w+):", text[pos:]):
         piece = token.group(0)
         if piece in "{([":
             depth += 1
@@ -672,7 +675,7 @@ def _validator_tags():
             if depth == 0:
                 return keys
             depth -= 1
-        elif depth == 0:
+        elif depth == 1:
             keys.append(token.group(1))
     pytest.fail("the bundle's SerializedValue validator never ends")
 
@@ -702,15 +705,16 @@ def test_a_node_that_is_no_tag_is_refused_by_name(page, engine):
 
 
 def test_every_tag_the_protocol_validator_accepts_is_a_tag_this_module_handles():
-    """The validator of the installed driver (`scheme.SerializedValue`) lists `n b s v d u bi ta e r a o h id ref`: `id` only marks an array or an object,
-    every other is a value. Its PAGE side (`parseEvaluationResultValue`) decodes one more, `ab`, which the validator does not list and the decoder here
-    embeds. The set this module handles is exactly those: a tag a newer driver adds is red here until it is handled and given a sample above."""
+    """The validator of the installed driver (`scheme.SerializedValue`) lists `n b s v d u bi ta e r a o h [fn] id ref`: `id` only marks an array or an object,
+    `fn` is the JS-only exposeFunctions callback binding (not ported to Python), and every other is a value. Its PAGE side (`parseEvaluationResultValue`)
+    decodes one more, `ab`, which the validator does not list and the decoder here embeds. The set this module handles is exactly those: a tag a newer
+    driver adds is red here until it is handled and given a sample above."""
     from invisible_playwright._juggler import _arguments
     validator = set(_validator_tags())
     assert {"n", "b", "s", "v", "d", "u", "bi", "ta", "e", "r", "a", "o", "h", "id", "ref"} <= validator, validator
     page_side = {"ab"} if '"ab" in value' in _installed_bundle() else set()
     assert page_side == {"ab"}, "the page side of the driver no longer decodes `ab`"
-    assert set(_arguments.VALUE_TAGS) == (validator - {"id"}) | page_side
+    assert set(_arguments.VALUE_TAGS) == (validator - {"id", "fn"}) | page_side
 
 
 # --- the divergences from stock, each pinned by the TEXT it answers with -------------------------------------------------------------------
