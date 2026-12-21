@@ -448,9 +448,9 @@ def test_shadow_landing_rejects_siblings_and_overlays(nested_page, nested_origin
         x, y = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
 
         def hits():
-            return bool(handle._sync(handle._impl_obj._channel.send(
-                "checkHitTarget", None, {"point": {"x": x, "y": y}},
-                is_internal=True)))
+            server = handle._impl_obj._connection._transport._server
+            return bool(server.object(handle._impl_obj._guid).op_check_hit_target(
+                {"point": {"x": x, "y": y}})["value"])
 
         assert hits()
         handle.evaluate("""el => {

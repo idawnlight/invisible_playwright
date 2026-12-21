@@ -170,48 +170,68 @@ def test_2_in_process_the_filechooser_handler_hears_a_direct_click_on_the_input(
 #  3-6. A served browser and a STOCK client.
 # ---------------------------------------------------------------------------------------------------------------------------------------------------------
 def test_3_served_with_a_stock_client_expect_file_chooser_then_a_path_uploads(stock_browser, probe_file):
-    page = stock_browser.new_context().new_page()
-    page.set_content(PAGE)
-    chooser = _chooser_after(page, lambda: page.click("input"), "served + stock client, expect_file_chooser")
-    _upload(chooser, str(probe_file), "served + stock client, a path (createTempFiles)")
-    _the_input_holds_the_file(page, "served + stock client, a path")
+    context = stock_browser.new_context()
+    try:
+        page = context.new_page()
+        page.set_content(PAGE)
+        chooser = _chooser_after(page, lambda: page.click("input"), "served + stock client, expect_file_chooser")
+        _upload(chooser, str(probe_file), "served + stock client, a path (createTempFiles)")
+        _the_input_holds_the_file(page, "served + stock client, a path")
+    finally:
+        context.close()
 
 
 def test_4_served_with_a_stock_client_the_filechooser_handler_hears_the_click(stock_browser, probe_file):
-    page = stock_browser.new_context().new_page()
-    page.set_content(PAGE)
-    chooser = _chooser_by_handler(page, lambda: page.click("input"), "served + stock client")
-    _upload(chooser, str(probe_file), "served + stock client, a path (createTempFiles), handler form")
-    _the_input_holds_the_file(page, "served + stock client, a path, handler form")
+    context = stock_browser.new_context()
+    try:
+        page = context.new_page()
+        page.set_content(PAGE)
+        chooser = _chooser_by_handler(page, lambda: page.click("input"), "served + stock client")
+        _upload(chooser, str(probe_file), "served + stock client, a path (createTempFiles), handler form")
+        _the_input_holds_the_file(page, "served + stock client, a path, handler form")
+    finally:
+        context.close()
 
 
 def test_5_served_with_a_stock_client_the_event_alone_comes_with_the_input_element(stock_browser):
     """The event and nothing else: no `set_files`. Red here is a lost EVENT; green here and red in test 3 is a refused UPLOAD."""
-    page = stock_browser.new_context().new_page()
-    page.set_content(PAGE)
-    chooser = _chooser_after(page, lambda: page.click("input"), "served + stock client, event only")
-    assert chooser.page is page, "the chooser belongs to another page"
-    described = chooser.element.evaluate("e => e.tagName + ':' + e.type")
-    assert described == "INPUT:file", "the chooser's element is %r, not the input" % described
-    assert chooser.is_multiple() is False, "the chooser says a single-file input takes several files"
+    context = stock_browser.new_context()
+    try:
+        page = context.new_page()
+        page.set_content(PAGE)
+        chooser = _chooser_after(page, lambda: page.click("input"), "served + stock client, event only")
+        assert chooser.page is page, "the chooser belongs to another page"
+        described = chooser.element.evaluate("e => e.tagName + ':' + e.type")
+        assert described == "INPUT:file", "the chooser's element is %r, not the input" % described
+        assert chooser.is_multiple() is False, "the chooser says a single-file input takes several files"
+    finally:
+        context.close()
 
 
 def test_6a_served_with_a_stock_client_set_files_with_a_path_streams_through_create_temp_files(stock_browser, probe_file):
     """A path over `connect` is the streamed branch (`createTempFiles`), which the perimeter refuses: the message names what came back."""
-    page = stock_browser.new_context().new_page()
-    page.set_content(PAGE)
-    chooser = _chooser_after(page, lambda: page.click("input"), "served + stock client, path form")
-    _upload(chooser, str(probe_file), "served + stock client, a path: createTempFiles + streams")
-    _the_input_holds_the_file(page, "served + stock client, a path")
+    context = stock_browser.new_context()
+    try:
+        page = context.new_page()
+        page.set_content(PAGE)
+        chooser = _chooser_after(page, lambda: page.click("input"), "served + stock client, path form")
+        _upload(chooser, str(probe_file), "served + stock client, a path: createTempFiles + streams")
+        _the_input_holds_the_file(page, "served + stock client, a path")
+    finally:
+        context.close()
 
 
 def test_6b_served_with_a_stock_client_set_files_with_an_in_memory_payload_avoids_create_temp_files(stock_browser):
     """A payload over `connect` is sent as `payloads` in `setInputFiles` (no `createTempFiles`): green here and red in 6a is the streamed path alone."""
-    page = stock_browser.new_context().new_page()
-    page.set_content(PAGE)
-    chooser = _chooser_after(page, lambda: page.click("input"), "served + stock client, payload form")
-    _upload(chooser, {"name": FILE_NAME, "mimeType": "text/plain", "buffer": FILE_BYTES}, "served + stock client, a payload")
-    _the_input_holds_the_file(page, "served + stock client, a payload")
+    context = stock_browser.new_context()
+    try:
+        page = context.new_page()
+        page.set_content(PAGE)
+        chooser = _chooser_after(page, lambda: page.click("input"), "served + stock client, payload form")
+        _upload(chooser, {"name": FILE_NAME, "mimeType": "text/plain", "buffer": FILE_BYTES}, "served + stock client, a payload")
+        _the_input_holds_the_file(page, "served + stock client, a payload")
+    finally:
+        context.close()
 
 
 # ---------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -265,11 +285,15 @@ def test_8_served_with_a_stock_client_a_streamed_file_reaches_the_page_with_its_
     big_ms, small_ms = 1_600_000_123_456, 1_650_000_654_321
     os.utime(big, ns=(big_ms * 1_000_000, big_ms * 1_000_000))
     os.utime(small, ns=(small_ms * 1_000_000, small_ms * 1_000_000))
-    page = stock_browser.new_context().new_page()
-    page.set_content(MANY)
-    chooser = _chooser_after(page, lambda: page.click("input"), "served + stock client, two streamed files")
-    _upload(chooser, [str(big), str(small)], "served + stock client, two paths: createTempFiles + streams")
-    read = page.evaluate(READ_ALL)
-    seen = [(f["name"], f["size"], f["lastModified"]) for f in read]
-    assert seen == [("alpha.bin", len(big_bytes), big_ms), ("beta.txt", len(small_bytes), small_ms)], "the page read %r" % (seen,)
-    assert [base64.b64decode(f["base64"]) for f in read] == [big_bytes, small_bytes], "the bytes the page read are not the bytes of the file"
+    context = stock_browser.new_context()
+    try:
+        page = context.new_page()
+        page.set_content(MANY)
+        chooser = _chooser_after(page, lambda: page.click("input"), "served + stock client, two streamed files")
+        _upload(chooser, [str(big), str(small)], "served + stock client, two paths: createTempFiles + streams")
+        read = page.evaluate(READ_ALL)
+        seen = [(f["name"], f["size"], f["lastModified"]) for f in read]
+        assert seen == [("alpha.bin", len(big_bytes), big_ms), ("beta.txt", len(small_bytes), small_ms)], "the page read %r" % (seen,)
+        assert [base64.b64decode(f["base64"]) for f in read] == [big_bytes, small_bytes], "the bytes the page read are not the bytes of the file"
+    finally:
+        context.close()

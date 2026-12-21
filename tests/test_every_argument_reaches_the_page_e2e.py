@@ -73,9 +73,12 @@ def test_a_primitive_handle_arrives_as_its_value(page):
 
 
 def test_a_float_zero_arrives_as_minus_zero_as_the_stock_client_sends_it(page):
-    # the client's `serialize_value` tags every float zero `{v: "-0"}` (`value == float("-0")`), and stock's `parseEvaluationResultValue` makes it -0
-    assert page.evaluate("x => Object.is(x, -0)", 0.0) is True
-    assert page.evaluate("a => Object.is(a[0], -0)", [0.0]) is True
+    # Playwright 1.66.1's `serialize_value` preserves the sign of float zero (`-0.0` -> `{v: "-0"}`, `+0.0` -> `{n: 0.0}`)
+    assert page.evaluate("x => Object.is(x, -0)", -0.0) is True
+    assert page.evaluate("a => Object.is(a[0], -0)", [-0.0]) is True
+    assert page.evaluate("x => Object.is(x, 0)", 0.0) is True
+    assert page.evaluate("x => Object.is(x, -0)", 0.0) is False
+    assert page.evaluate("a => Object.is(a[0], 0) && !Object.is(a[0], -0)", [0.0]) is True
     assert page.evaluate("x => Object.is(x, 0)", 0) is True
 
 
@@ -91,9 +94,23 @@ def test_nan_and_the_infinities_arrive_as_themselves(page, value, check):
 
 
 def test_an_undefined_inside_an_object_keeps_its_key(page):
-    # stock: `v: "undefined"` is `undefined` and the key stays (the client sends a value it cannot name as undefined)
-    got = page.evaluate("o => [Object.keys(o), o.u === undefined, 'u' in o]", {"a": 1, "u": object()})
-    assert got == [["a", "u"], True, True]
+    from invisible_playwright._pw._impl.js_handle import parse_result
+    from invisible_playwright.sync_api import Error
+
+    # stock: `v: "undefined"` is `undefined` and the key stays; Playwright 1.66.1 rejects unknown Python objects at serialization time
+    res = page.main_frame._sync(
+        page.main_frame._impl_obj._channel.evaluateExpression(
+            expression="o => [Object.keys(o), o.u === undefined, 'u' in o]",
+            isFunction=True,
+            arg={
+                "value": {"o": [{"k": "a", "v": {"n": 1}}, {"k": "u", "v": {"v": "undefined"}}], "id": 1},
+                "handles": [],
+            },
+        )
+    )
+    assert parse_result(res["value"]) == [["a", "u"], True, True]
+    with pytest.raises(Error, match="Attempting to serialize unexpected value"):
+        page.evaluate("o => [Object.keys(o), o.u === undefined, 'u' in o]", {"a": 1, "u": object()})
 
 
 def test_a_repeated_object_arrives_as_one_object(page):
@@ -235,7 +252,7 @@ def test_decoding_an_argument_makes_no_call_the_page_can_see(counting_page):
     got = counting_page.evaluate(
         "d => [d.date instanceof Date, d.date.toISOString(), d.url instanceof URL, d.url.href, d.err instanceof Error, d.err.message,"
         " d.x === d.y, Object.is(d.zero, -0), Number.isNaN(d.nan)]",
-        {"date": WHEN, "url": urlparse("https://page.test/a?b=1"), "err": ValueError("boom"), "x": shared, "y": shared, "zero": 0.0,
+        {"date": WHEN, "url": urlparse("https://page.test/a?b=1"), "err": ValueError("boom"), "x": shared, "y": shared, "zero": -0.0,
          "nan": float("nan")})
     assert got == [True, "2021-07-28T20:26:32.123Z", True, "https://page.test/a?b=1", True, "boom", True, True, True]
     assert _page_saw(counting_page) == ZERO

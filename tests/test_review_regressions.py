@@ -26,7 +26,7 @@ def test_op_screenshot_applies_and_removes_masks_even_when_screenshot_fails():
     calls: list[tuple[str, tuple]] = []
 
     class FakeInjected:
-        def evaluate(self, frame_id, expr):
+        def evaluate(self, frame_id, expr, **_kw):
             calls.append(("evaluate", (frame_id, expr)))
             if "fullWidth" in expr:
                 return {"x": 10, "y": 20, "width": 800, "height": 600, "fullWidth": 800, "fullHeight": 600}
@@ -91,7 +91,7 @@ def test_op_screenshot_applies_and_removes_masks_even_when_screenshot_fails():
 
 def test_op_screenshot_raises_when_mask_overlay_fails_instead_of_returning_unmasked():
     class FakeInjected:
-        def evaluate(self, _fid, _expr):
+        def evaluate(self, _fid, _expr, **_kw):
             return {"x": 0, "y": 0}
 
         def query_selector_all(self, _fid, _sel):

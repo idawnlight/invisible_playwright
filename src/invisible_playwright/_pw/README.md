@@ -26,6 +26,7 @@ also where the repository's English gate reads it.
 | `_impl/out_of_process.py` | wires `PlaywrightClient` to `invisible_playwright._juggler.transport.make_transport` instead of `PipeTransport` |
 | `_impl/browser.py` | reserves deterministic page numbers (0, 1, 2, ...) at call time before the first `await` |
 | `_impl/browser_context.py` | attaches the client-reserved `pageNumber` to `newPage` requests and preserves the client-side dialog auto-answer note |
+| `_impl/connection.py` | rejects the awaiting command callback if reply validation or dispatch fails instead of deadlocking the caller |
 | `_impl/playwright.py` | keeps Firefox and Chromium active and refuses `webkit` with a `ValueError` |
 | `_impl/frame.py`, `_impl/page.py`, `_impl/locator.py` | preserves `isolated` on `evaluate` / `evaluate_handle`, public `evaluate_read`, and repeatable `readAll` for `Locator.all_inner_texts` / `all_text_contents` |
 | `_impl/protocol/validator.py`, `_impl/protocol_channels.py`, `_impl/_protocol.py` | declares the fork wire extensions (`pageNumber`, `isolated`, `repeatable`, `readAll`, `humanise`) so strict protocol validation accepts them |

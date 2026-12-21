@@ -1011,16 +1011,16 @@ class ElementHandleDispatcher(Dispatcher):
             self.frame.frame_id, self.object_id)}
 
     def op_inner_text(self, params: Dict) -> Any:
-        return {"value": self.injected.inner_text(
-            self.frame.frame_id, self.object_id)}
+        val = self.injected.inner_text(self.frame.frame_id, self.object_id)
+        return {"value": "" if val is None else val}
 
     def op_inner_html(self, params: Dict) -> Any:
-        return {"value": self.injected.inner_html(
-            self.frame.frame_id, self.object_id)}
+        val = self.injected.inner_html(self.frame.frame_id, self.object_id)
+        return {"value": "" if val is None else val}
 
     def op_input_value(self, params: Dict) -> Any:
-        return {"value": self.injected.input_value(
-            self.frame.frame_id, self.object_id)}
+        val = self.injected.input_value(self.frame.frame_id, self.object_id)
+        return {"value": "" if val is None else val}
 
     def op_get_attribute(self, params: Dict) -> Any:
         return {"value": self.injected.get_attribute(
@@ -1527,10 +1527,12 @@ class FrameDispatcher(Dispatcher):
 
     # ── reading ─────────────────────────────────────────────────────────────
     def op_title(self, params: Dict) -> Any:
-        return {"value": self.injected.title(self.frame_id)}
+        val = self.injected.title(self.frame_id)
+        return {"value": "" if val is None else val}
 
     def op_content(self, params: Dict) -> Any:
-        return {"value": self.injected.content(self.frame_id)}
+        val = self.injected.content(self.frame_id)
+        return {"value": "" if val is None else val}
 
     def op_query_selector(self, params: Dict) -> Any:
         return self._query_selector(params)
@@ -1646,13 +1648,16 @@ class FrameDispatcher(Dispatcher):
         return self._read(params, "textContent")
 
     def op_inner_text(self, params: Dict) -> Any:
-        return self._read(params, "innerText")
+        res = self._read(params, "innerText")
+        return {"value": "" if res.get("value") is None else res["value"]}
 
     def op_inner_html(self, params: Dict) -> Any:
-        return self._read(params, "innerHTML")
+        res = self._read(params, "innerHTML")
+        return {"value": "" if res.get("value") is None else res["value"]}
 
     def op_input_value(self, params: Dict) -> Any:
-        return self._read(params, "inputValue")
+        res = self._read(params, "inputValue")
+        return {"value": "" if res.get("value") is None else res["value"]}
 
     def op_get_attribute(self, params: Dict) -> Any:
         return self._read(params, "attribute", params["name"])
@@ -4895,16 +4900,24 @@ class PageDispatcher(Dispatcher):
         # A clip the CALLER supplied is passed through untouched. Playwright
         # documents it in page coordinates, which is what the engine wants, so
         # there is nothing to translate.
+        deadline = Deadline(self.frame._timeout(params))
         clip = params.get("clip")
         if not clip:
+            if deadline.passed():
+                raise TimeoutError(
+                    "Timeout %dms exceeded taking screenshot"
+                    % round((deadline.seconds or 0) * 1000))
             box = self.injected.evaluate(
                 self.frame.frame_id,
                 "({x: window.scrollX, y: window.scrollY,"
                 " width: window.innerWidth, height: window.innerHeight,"
-                " fullWidth: Math.max(document.documentElement.scrollWidth,"
-                "                     document.body ? document.body.scrollWidth : 0),"
-                " fullHeight: Math.max(document.documentElement.scrollHeight,"
-                "                      document.body ? document.body.scrollHeight : 0)})")
+                " fullWidth: Math.max("
+                "   document.documentElement ? document.documentElement.scrollWidth : (window.innerWidth || 0),"
+                "   document.body ? document.body.scrollWidth : 0),"
+                " fullHeight: Math.max("
+                "   document.documentElement ? document.documentElement.scrollHeight : (window.innerHeight || 0),"
+                "   document.body ? document.body.scrollHeight : 0)})",
+                timeout=deadline.left())
             # A page that cannot be measured still gets photographed, at the
             # size the caller most likely has. Failing here would turn an
             # unusual page into no screenshot at all.
@@ -4922,18 +4935,22 @@ class PageDispatcher(Dispatcher):
             mask_color = params.get("maskColor") or "#FF00FF"
             mask_id = self._install_screenshot_masks(masks, mask_color)
         try:
+            if deadline.passed():
+                raise TimeoutError(
+                    "Timeout %dms exceeded taking screenshot"
+                    % round((deadline.seconds or 0) * 1000))
             result = self.send("Page.screenshot", only_set({
                 "mimeType": "image/jpeg" if params.get("type") == "jpeg"
                             else "image/png",
                 "clip": clip,
                 "quality": params.get("quality"),
                 "omitDeviceScaleFactor": params.get("scale") == "css",
-            }), timeout=self.frame._timeout(params)) or {}
+            }), timeout=deadline.left()) or {}
         finally:
             self._remove_screenshot_masks(mask_id)
         # ⛔ BASE64 IN, BASE64 OUT. The client decodes it; decoding here and
         # handing back bytes puts a str() of a bytes object in the answer.
-        return {"binary": result.get("data")}
+        return {"binary": result.get("data") or ""}
 
     # ── page-level odds and ends ────────────────────────────────────────────
     def op_request_gc(self, params: Dict) -> Any:
@@ -4993,7 +5010,7 @@ class PageDispatcher(Dispatcher):
                               "(() => { const s = window.%s; const o = [];"
                               " for (let i = 0; i < s.length; i++) {"
                               "   const k = s.key(i);"
-                              "   o.push({name: k, value: s.getItem(k)}); }"
+                              "   o.push({name: k ?? '', value: s.getItem(k) ?? ''}); }"
                               " return o; })()")
         return {"items": items or []}
 
@@ -6016,9 +6033,21 @@ class BrowserContextDispatcher(Dispatcher):
                            {"cookies": params.get("cookies") or []})
         return None
 
+    def _normalize_cookies(self, cookies: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        default_ss = "Lax" if self.browser.browser_name == "chromium" else "None"
+        out: List[Dict[str, Any]] = []
+        for c in cookies:
+            if not isinstance(c, dict):
+                continue
+            item = dict(c)
+            if item.get("sameSite") not in ("Strict", "Lax", "None"):
+                item["sameSite"] = default_ss
+            out.append(item)
+        return out
+
     def op_cookies(self, params: Dict) -> Any:
         result = self._browser_send("Browser.getCookies", {}) or {}
-        cookies = result.get("cookies") or []
+        cookies = self._normalize_cookies(result.get("cookies") or [])
         urls = params.get("urls") or []
         if urls:
             wanted = [host_of(u) for u in urls]
@@ -6089,7 +6118,8 @@ class BrowserContextDispatcher(Dispatcher):
         an empty origins list would look complete and silently lose half the
         state a caller is trying to save."""
         result = self._browser_send("Browser.getCookies", {}) or {}
-        return {"cookies": result.get("cookies") or [], "origins": []}
+        cookies = self._normalize_cookies(result.get("cookies") or [])
+        return {"cookies": cookies, "origins": []}
 
     def op_close(self, params: Dict) -> Any:
         with self._close_lock:
@@ -7857,5 +7887,4 @@ class JugglerServer(Server):
                          "utils": utils.channel},
             guid="Playwright")
         return {"playwright": playwright.channel}
-
 

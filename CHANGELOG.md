@@ -4,6 +4,21 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.65.1] - 2026-12-21
+
+### Fixed
+- **Prevent permanent RPC deadlocks on protocol validation errors (`_pw/_impl/connection.py`)**:
+  - Guarded command reply decoding (`details_validator` and `Result` `validator`) in `Connection.dispatch()` so any `ValidationError` or dispatch error rejects the awaiting callback immediately instead of escaping to `out_of_process.py` and leaving the caller hung indefinitely.
+- **Chromium `context.cookies()` / `storage_state()` schema deadlock & `add_cookies()` context isolation (`_cdp/bridge.py`, `_juggler/server.py`)**:
+  - Normalized CDP `Storage.getCookies` entries to match Playwright 1.66.1's `NetworkCookie` validator (defaulting omitted `sameSite` to `"Lax"`, mapping CHIPS dict `partitionKey` to string `partitionKey` + boolean `_crHasCrossSiteAncestor`, and coercing field types) with defensive normalization in `BrowserContextDispatcher.op_cookies` / `op_storage_state`.
+  - Fixed `Browser.setCookies` to pass `browserContextId` at the top level of `Storage.setCookies` (isolating non-default contexts) and convert string `partitionKey` back into CDP's object form.
+  - Guarded required `t_string` / `t_binary` returns (`op_screenshot`, `op_aria_snapshot`, `op_inner_text`, `op_inner_html`, `op_input_value`, `op_title`, `op_content`, `op_storage_items`) against `None`.
+- **Chromium `page.screenshot()` 30s timeout during cross-origin navigation & utility-context collision (`_cdp/bridge.py`, `_juggler/server.py`)**:
+  - Woke orphaned in-flight `Page.captureScreenshot` calls on main-frame `Page.frameNavigated` and `Runtime.executionContextsCleared` (releasing `_vp_reader` / `_vp_mutator` before retrying within the caller's deadline), prevented `_clip_needs_beyond_viewport` from escalating transient mid-navigation probe errors to exclusive `_vp_mutator`, null-guarded `document.documentElement` in `op_screenshot`, and bounded total screenshot work under a single `Deadline`.
+  - Epoch-qualified main-frame utility context IDs and immediately translated `"Inspected target navigated or closed"` to `Execution context was destroyed!` so cross-origin renderer swaps cannot collide V8 `executionContextId`s.
+- **Playwright 1.66.1 E2E test compatibility**:
+  - Updated `test_nested_frame_actions.py`, `test_expose_binding_e2e.py` (`Disposable.close()`), `test_every_argument_reaches_the_page_e2e.py` (`-0.0` vs `+0.0` and strict serializer error on unknown objects), and closed leaked contexts in `test_a_file_chooser_reaches_every_client_e2e.py`.
+
 ## [0.65.0] - 2026-12-21
 
 ### Changed

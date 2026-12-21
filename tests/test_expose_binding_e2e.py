@@ -131,7 +131,7 @@ def test_a_disposed_function_is_gone_now_and_in_the_documents_to_come(browser, u
     page.goto(url, wait_until="load")
     handle = page.expose_function("gone", lambda: 1)
     assert page.evaluate("gone()") == 1
-    handle.dispose()
+    handle.close()
     assert page.evaluate("typeof gone") == "undefined"
     page.goto(url + "?again", wait_until="load")
     assert page.evaluate("typeof gone") == "undefined"

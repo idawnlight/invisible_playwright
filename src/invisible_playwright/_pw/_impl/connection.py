@@ -316,28 +316,34 @@ class Connection(EventEmitter):
             if not callback:
                 raise Error(f"Cannot find command to respond: {id}")
             del self._callbacks[id]
-            if error and not result:
-                parsed_error = parse_error(error)
-                parsed_error._log = log or []
-                parsed_error = cast(
-                    PlaywrightError,
-                    rewrite_error_message(
-                        parsed_error, parsed_error.message + format_call_log(log)
-                    ),
-                )
-                details_validator = maybe_find_validator(
-                    callback.type, callback.method, "ErrorDetails"
-                )
-                if details_validator:
-                    parsed_error._details = details_validator(
-                        error_details or {}, "", self._validator_from_wire_context()
+            # MODIFIED by invisible_playwright: reject the awaiting callback on
+            # reply validation or dispatch failure instead of leaking out of
+            # dispatch() and deadlocking the caller.
+            try:
+                if error and not result:
+                    parsed_error = parse_error(error)
+                    parsed_error._log = log or []
+                    parsed_error = cast(
+                        PlaywrightError,
+                        rewrite_error_message(
+                            parsed_error, parsed_error.message + format_call_log(log)
+                        ),
                     )
-                callback.reject(parsed_error)
-            else:
-                validator = find_validator(callback.type, callback.method, "Result")
-                callback.resolve(
-                    validator(result, "", self._validator_from_wire_context())
-                )
+                    details_validator = maybe_find_validator(
+                        callback.type, callback.method, "ErrorDetails"
+                    )
+                    if details_validator:
+                        parsed_error._details = details_validator(
+                            error_details or {}, "", self._validator_from_wire_context()
+                        )
+                    callback.reject(parsed_error)
+                else:
+                    validator = find_validator(callback.type, callback.method, "Result")
+                    callback.resolve(
+                        validator(result, "", self._validator_from_wire_context())
+                    )
+            except Exception as exc:
+                callback.reject(exc)
             return
 
         if debug_logger.is_enabled("channel"):
