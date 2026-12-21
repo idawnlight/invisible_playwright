@@ -82,9 +82,19 @@ def test_the_posix_pipe_carries_messages_both_ways(firefox_binary, served, first
         f.writelines("user_pref(%s, %s);\n" % (json.dumps(k), json.dumps(v)) for k, v in first_run_prefs.items())
     c = conn.launch(str(firefox_binary), profile, headless=True)
     sessions: dict = {}
-    c.add_listener(lambda m, p, s: (
-        sessions.__setitem__(p["targetInfo"]["targetId"], p["sessionId"])
-        if m == "Browser.attachedToTarget" else None))
+    buffered: dict = {}
+    buf_lock = threading.Lock()
+    live_sessions: set = set()
+
+    def _record(m, p, s):
+        if m == "Browser.attachedToTarget":
+            sessions[p["targetInfo"]["targetId"]] = p["sessionId"]
+        elif s is not None:
+            with buf_lock:
+                if s not in live_sessions:
+                    buffered.setdefault(s, []).append((m, p))
+
+    c.add_listener(_record)
     try:
         # ⛔ The first WRITE is the assertion, not the launch. The broken
         # version reached this line with a healthy-looking process and died
@@ -100,11 +110,19 @@ def test_the_posix_pipe_carries_messages_both_ways(firefox_binary, served, first
             "the browser never attached to the page it just created: messages "
             "go out and nothing comes back")
         session = sessions[page["targetId"]]
-        life = Lifecycle(c, session)
+        lifecycle = Lifecycle(c, session)
         injected = InjectedScript(c, session)
+        with buf_lock:
+            live_sessions.add(session)
+            missed = buffered.pop(session, [])
+        for m, p in missed:
+            lifecycle._route(m, p, session)
+            injected._route(m, p, session)
         injected.install()
-        life.goto(served, until="load", timeout=40)
-        assert injected.title(life.main_frame) == "posix", (
+        lifecycle.wait_for_main_frame(timeout=30.0)
+        lifecycle.wait_for_page_ready(timeout=30.0)
+        lifecycle.goto(served, until="load", timeout=40)
+        assert injected.title(lifecycle.main_frame) == "posix", (
             "the page loaded but its title did not come back through the pipe")
     finally:
         try:

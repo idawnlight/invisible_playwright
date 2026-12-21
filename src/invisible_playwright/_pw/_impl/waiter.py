@@ -31,7 +31,8 @@ from typing import (
     Union,
 )
 
-from invisible_playwright._pw._impl.errors import TimeoutError
+# MODIFIED by invisible_playwright: import TargetClosedError for connection-close rejection.
+from invisible_playwright._pw._impl.errors import TargetClosedError, TimeoutError
 from invisible_playwright._pw._impl.utils.crypto import create_guid
 from invisible_playwright._pw._impl.utils.stack_trace import rewrite_error_message
 from invisible_playwright._pw._impl.utils.tasks import completed, fire_and_forget, race
@@ -63,6 +64,35 @@ class Waiter:
                 internal=True,
             ),
         ]
+        # MODIFIED by invisible_playwright: fail active waiters immediately when
+        # the connection closes (for example after a protocol or schema error).
+        conn = channel_owner._connection
+        if conn._closed_error:
+            err = conn._closed_error
+            self.reject_immediately(
+                TargetClosedError(
+                    err.message if isinstance(err, TargetClosedError) else str(err)
+                )
+            )
+        else:
+            close_failure: "asyncio.Future[Any]" = conn._loop.create_future()
+
+            def on_conn_close() -> None:
+                conn.remove_listener("close", on_conn_close)
+                if not close_failure.done():
+                    err = conn._closed_error
+                    close_failure.set_exception(
+                        TargetClosedError(
+                            err.message
+                            if isinstance(err, TargetClosedError)
+                            else (str(err) if err else None)
+                        )
+                    )
+
+            conn.add_listener("close", on_conn_close)
+            self._reject_on(
+                close_failure, lambda: conn.remove_listener("close", on_conn_close)
+            )
 
     @staticmethod
     def create_for_event(channel_owner: "ChannelOwner", event: str) -> "Waiter":

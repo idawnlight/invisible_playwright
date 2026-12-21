@@ -166,7 +166,11 @@ async def connect_to_endpoint(
             connection.dispatch(message)
         except Exception as e:
             # Python: String(e) is the name and the message of the error.
-            close_error = f"{e.name if isinstance(e, Error) else type(e).__name__}: {e}"
+            # MODIFIED by invisible_playwright: fall back to the Python class name
+            # when a local Error has name=None, and close the connection immediately.
+            err_name = (e.name or type(e).__name__) if isinstance(e, Error) else type(e).__name__
+            close_error = f"{err_name}: {e}"
+            connection.close(close_error)
             fire_and_forget(transport.close())
 
     transport.on_message(on_message)

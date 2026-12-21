@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import http
 import json
 import os
 import pathlib
@@ -162,7 +163,7 @@ class TracingDispatcher(RefusingDispatcher):
         # ⛔ These two answer instead of refusing because `close()` calls them
         # on the way out: refusing here would turn every clean shutdown into an
         # error about a feature the caller never asked for.
-        return {"artifact": None}
+        return {}
 
 
 class DebuggerDispatcher(RefusingDispatcher):
@@ -528,8 +529,57 @@ _WEB_PERMISSION_TO_ENGINE = {
     "screen-wake-lock": "screen-wake-lock",
 }
 
+#: Standard Playwright/CDP web permission names accepted on the Chromium backend.
+_CHROMIUM_WEB_PERMISSIONS = frozenset({
+    "geolocation",
+    "midi",
+    "midi-sysex",
+    "notifications",
+    "camera",
+    "microphone",
+    "background-sync",
+    "ambient-light-sensor",
+    "accelerometer",
+    "gyroscope",
+    "magnetometer",
+    "accessibility-events",
+    "clipboard-read",
+    "clipboard-write",
+    "payment-handler",
+    "storage-access",
+    "local-fonts",
+    "push",
+    "persistent-storage",
+    "screen-wake-lock",
+    "idle-detection",
+    "periodic-background-sync",
+    "system-wake-lock",
+    "window-management",
+    "local-network-access",
+    "top-level-storage-access",
+})
 
-def _engine_permissions(permissions) -> List[str]:
+#: Load states defined by Playwright's protocol (excludes Puppeteer-only states
+#: such as `networkidle2` that `invisible_core`'s lifecycle also tracks).
+_PLAYWRIGHT_LOAD_STATES = frozenset(("commit", "domcontentloaded", "load", "networkidle"))
+
+#: Playwright sends `local`/`session`; legacy callers may pass full DOM names.
+_STORAGE_KINDS = {
+    "local": "localStorage",
+    "session": "sessionStorage",
+    "localStorage": "localStorage",
+    "sessionStorage": "sessionStorage",
+}
+
+
+def _engine_permissions(permissions, *, browser_name: str = "firefox") -> List[str]:
+    if browser_name == "chromium":
+        out = []
+        for permission in permissions:
+            if permission not in _CHROMIUM_WEB_PERMISSIONS:
+                raise ProtocolException("Unknown permission: %s" % (permission,))
+            out.append(permission)
+        return out
     engine_names = []
     for permission in permissions:
         if permission not in _WEB_PERMISSION_TO_ENGINE:
@@ -1026,24 +1076,45 @@ class ElementHandleDispatcher(Dispatcher):
         return {"value": self.injected.get_attribute(
             self.frame.frame_id, self.object_id, params["name"])}
 
+    def _utility_handle(self, remote: Dict, ctx_id: str) -> "ElementHandleDispatcher":
+        """Wrap a utility-world RemoteObject, preserving primitives without an objectId."""
+        object_id = (remote or {}).get("objectId") or ""
+        is_node = bool(object_id and (remote or {}).get("subtype") == "node")
+        return ElementHandleDispatcher(
+            self.server,
+            self.frame,
+            object_id,
+            world="utility",
+            remote=remote or {},
+            node=is_node,
+            context=ctx_id if object_id else None,
+        )
+
     def op_get_property(self, params: Dict) -> Any:
+        if not self.object_id:
+            return {"handle": ElementHandleDispatcher(
+                self.server, self.frame, "", world=self.world,
+                remote={"type": "undefined"}, node=False).channel}
         if self.world in ("caller", "isolated"):
             remote = self._in_caller("(injected, o, n) => o[n]",
                                    {"value": params["name"]}, by_value=False)
             return {"handle": self.frame._handle_from_caller(remote, world=self.world).channel}
-        object_id = self.injected.call(
-            self.frame.frame_id,
-            "(injected, o, n) => o[n]",
-            {"objectId": self.object_id}, params["name"], by_value=False)
-        handle = ElementHandleDispatcher(self.server, self.frame, object_id,
-                                         node=False)
-        return {"handle": handle.channel}
+        ctx_id = self._origin_context or self.injected.context_id(self.frame.frame_id)
+        remote = self.injected.call_raw(
+            ctx_id,
+            "(o, n) => o[n]",
+            [{"objectId": self.object_id}, {"value": params["name"]}],
+            by_value=False,
+        )
+        return {"handle": self._utility_handle(remote, ctx_id).channel}
 
     def op_get_property_list(self, params: Dict) -> Any:
         """⛔ ONE HANDLE PER PROPERTY, and each one holds its value alive. On a
         large object this is the most expensive call in the file, which is why
         `json_value` exists and should be preferred when the values are
         serialisable."""
+        if not self.object_id:
+            return {"properties": []}
         if self.world in ("caller", "isolated"):
             names = self._in_caller(
                 "(injected, o) => o === Object(o) ? Object.keys(o) : []",
@@ -1053,17 +1124,22 @@ class ElementHandleDispatcher(Dispatcher):
                     "(injected, o, n) => o[n]", {"value": name},
                     by_value=False), world=self.world).channel}
                 for name in names]}
-        names = self.injected.call(
-            self.frame.frame_id,
-            "(injected, o) => o === Object(o) ? Object.keys(o) : []",
-            {"objectId": self.object_id}) or []
+        ctx_id = self._origin_context or self.injected.context_id(self.frame.frame_id)
+        names = self.injected.call_raw(
+            ctx_id,
+            "(o) => o === Object(o) ? Object.keys(o) : []",
+            [{"objectId": self.object_id}],
+            by_value=True,
+        ).get("value") or []
         out = []
         for name in names:
-            object_id = self.injected.call(
-                self.frame.frame_id, "(injected, o, n) => o[n]",
-                {"objectId": self.object_id}, name, by_value=False)
-            handle = ElementHandleDispatcher(self.server, self.frame, object_id,
-                                             node=False)
+            remote = self.injected.call_raw(
+                ctx_id,
+                "(o, n) => o[n]",
+                [{"objectId": self.object_id}, {"value": name}],
+                by_value=False,
+            )
+            handle = self._utility_handle(remote, ctx_id)
             out.append({"name": name, "value": handle.channel})
         return {"properties": out}
 
@@ -1078,9 +1154,9 @@ class ElementHandleDispatcher(Dispatcher):
         caller can act on - it is an evaluation failure on a handle they were
         just given.
         """
+        if not self.object_id:
+            return {"value": _serialize(_remote_value(self.remote))}
         if self.world in ("caller", "isolated"):
-            if not self.object_id:
-                return {"value": _serialize(_remote_value(self.remote))}
             if self.world == "isolated":
                 return {"value": _serialize(_remote_value(self._in_caller(
                     "(injected, o) => o", by_value=True)))}
@@ -1378,6 +1454,12 @@ class FrameDispatcher(Dispatcher):
 
     def emit(self, method: str, params: Optional[Dict] = None) -> None:
         if method == "loadstate" and params:
+            add_state = params.get("add")
+            remove_state = params.get("remove")
+            if (add_state is not None and add_state not in _PLAYWRIGHT_LOAD_STATES) or (
+                remove_state is not None and remove_state not in _PLAYWRIGHT_LOAD_STATES
+            ):
+                return
             # ⛔ A LOAD STATE IS TOLD ONCE. The hand-over reconciles the frame with the lifecycle and the page's own listener then hears the
             # same `DOMContentLoaded`/`load`: whichever comes second finds the state already told and says nothing (a `page.on("load")`
             # that fired twice). A commit removes the states first, so the next document's are told again.
@@ -1446,7 +1528,10 @@ class FrameDispatcher(Dispatcher):
         self.url = url
         #: The load states the client has been told this frame has (the initializer's, then each `loadstate`): what the hand-over of the
         #: page from its buffer to its dispatcher compares the lifecycle's states with (`PageDispatcher._reconcile_frame`).
-        self.told_states = set(load_states or ["commit"])
+        filtered_states = [
+            s for s in (load_states or ["commit"]) if s in _PLAYWRIGHT_LOAD_STATES
+        ] or ["commit"]
+        self.told_states = set(filtered_states)
         #: The address the client has been TOLD (the initializer's, then each `navigated` once it has gone up). `url`
         #: is set a moment before the event is sent; a BindingCall waits for this one (`_announce_binding`).
         self.committed_url = url
@@ -1457,7 +1542,7 @@ class FrameDispatcher(Dispatcher):
         super().__init__(server, page if parent_frame else page.context,
                          {"url": url, "name": name,
                           "parentFrame": parent_frame.channel if parent_frame else None,
-                          "loadStates": load_states or ["commit"]})
+                          "loadStates": filtered_states})
 
     # ── the engines, which belong to the page ───────────────────────────────
     #
@@ -1510,7 +1595,8 @@ class FrameDispatcher(Dispatcher):
         result = self.lifecycle.goto(
             self._navigation_url(params["url"]), frame_id=self.frame_id,
             until=params.get("waitUntil") or "load",
-            timeout=self._timeout(params))
+            timeout=self._timeout(params),
+            referer=params.get("referer"))
         # Navigation events come from the engine, not a snapshot taken when
         # goto's lifecycle wait finished: another navigation may follow it.
         # ⛔ `goto` answers with a Response CHANNEL or null, never with a URL.
@@ -1571,6 +1657,8 @@ class FrameDispatcher(Dispatcher):
         in the document when there is not. THE ONE PLACE a selector is
         resolved with an element as root."""
         if root is None:
+            if strict:
+                return self.injected.query_selector(frame_id, selector, strict=True)
             return self.injected.query_selector(frame_id, selector)
         return self.injected.call(frame_id, _QUERY_IN, {"objectId": root},
                                   selector, strict, by_value=False)
@@ -1806,6 +1894,8 @@ class FrameDispatcher(Dispatcher):
         names = params.get("modifiers") or []
         mask = 0
         for name in names:
+            if name == "ControlOrMeta":
+                name = "Meta" if sys.platform == "darwin" else "Control"
             mask |= MODIFIER_MASK.get(name, 0)
         return {
             "button": _button(params.get("button")),
@@ -2430,6 +2520,93 @@ class FrameDispatcher(Dispatcher):
         "  }"
         "  return out; }")
 
+    #: Resolves a single element in the utility world with strict-mode enforcement
+    #: so Chromium can evaluate `to.have.property` against the main-world node
+    #: wrapper (where page expandos live and `wrappedJSObject` does not exist).
+    _EXPECT_RESOLVE_SINGLE = (
+        "(injected, sel) => {"
+        "  const parsed = injected.parseSelector(sel);"
+        "  const elements = injected.querySelectorAll(parsed, document);"
+        "  if (elements.length > 1)"
+        "    throw injected.strictModeViolationError(parsed, elements);"
+        "  return elements[0] || null;"
+        "}"
+    )
+
+    _EXPECT_PROPERTY_CALLER = (
+        "(element, options) => {"
+        "  let target = element;"
+        "  const properties = String(options.expressionArg || '').split('.');"
+        "  let missing = false;"
+        "  let received;"
+        "  for (let i = 0; i < properties.length - 1; i++) {"
+        "    if (target === null || target === undefined || typeof target !== 'object'"
+        "        || !(properties[i] in target)) {"
+        "      missing = true;"
+        "      break;"
+        "    }"
+        "    target = target[properties[i]];"
+        "  }"
+        "  if (!missing)"
+        "    received = target != null ? target[properties[properties.length - 1]] : undefined;"
+        "  const expected = options.expectedValue;"
+        "  const matches = received === expected"
+        "      || (typeof received === 'number' && typeof expected === 'number'"
+        "          && Number.isNaN(received) && Number.isNaN(expected));"
+        "  const out = { matches: !!matches, missingReceived: false };"
+        "  if (!!matches === !!options.isNot && !Array.isArray(received))"
+        "    out.unexpected = `  unexpected value \"${received}\"`;"
+        "  if (received === undefined || received === null) {"
+        "    out.received = null;"
+        "  } else if (typeof received === 'boolean' || typeof received === 'string'"
+        "             || (typeof received === 'number' && Number.isFinite(received))) {"
+        "    out.received = received;"
+        "  } else {"
+        "    out.received = String(received);"
+        "  }"
+        "  return out;"
+        "}"
+    )
+
+    def _browser_name(self) -> str:
+        page = getattr(self, "page", None)
+        ctx = getattr(page, "context", None)
+        browser = getattr(ctx, "browser", None)
+        return getattr(browser, "browser_name", "firefox") or "firefox"
+
+    def _expect_property_in_caller(self, frame_id: str, sel: str, options: Dict) -> Dict:
+        elem_oid = self.injected.call(
+            frame_id, self._EXPECT_RESOLVE_SINGLE, sel, by_value=False
+        )
+        if not elem_oid:
+            return {"matches": False, "missingReceived": True, "log": ""}
+        caller_ctx = self.injected.caller_context(frame_id)
+        caller_oid: Optional[str] = None
+        try:
+            preview = self.injected.call(
+                frame_id,
+                "(injected, el) => `  locator resolved to ${injected.previewNode(el)}`",
+                {"objectId": elem_oid},
+            ) or ""
+            caller_oid = self.injected.node_to_caller(frame_id, elem_oid)
+            if not caller_oid:
+                return {"matches": False, "missingReceived": True, "log": preview}
+            res = self.injected.call_raw(
+                caller_ctx,
+                self._EXPECT_PROPERTY_CALLER,
+                [{"objectId": caller_oid}, {"value": options}],
+                by_value=True,
+            )
+            out = res.get("value") if isinstance(res, dict) else None
+            if not isinstance(out, dict):
+                return {"matches": False, "missingReceived": True, "log": preview}
+            out["log"] = preview
+            return out
+        finally:
+            if caller_oid:
+                self.injected.release(caller_ctx, caller_oid)
+            self.injected.dispose(frame_id, elem_oid)
+
     @staticmethod
     def _structured(argument: Any) -> bool:
         """Whether Playwright's serialized argument is an object, an array, a
@@ -2473,6 +2650,12 @@ class FrameDispatcher(Dispatcher):
             refuse_handles(params["expectedValue"], "expect's expectedValue",
                            "the utility world, through the core")
             options["expectedValue"] = _deserialize(params["expectedValue"])
+        if (
+            expression == "to.have.property"
+            and sel is not None
+            and self._browser_name() == "chromium"
+        ):
+            return self._expect_property_in_caller(frame_id, sel, options)
         return self.injected.call(frame_id, self._EXPECT, sel, options) or {
             "matches": False, "missingReceived": True}
 
@@ -2539,8 +2722,6 @@ class FrameDispatcher(Dispatcher):
         """The frame and selector a locator finally points at."""
         frame_id, selector = self.enter_frames(params.get("selector") or "")
         return {
-            "frame": self.page.frame_for(frame_id).channel,
-            "selector": selector,
             "resolvedSelector": selector,
         }
 
@@ -2702,7 +2883,8 @@ class FrameDispatcher(Dispatcher):
             raise ProtocolException(
                 "readAll reads innerText or textContent, not %r" % what)
         frame_id, selector = self.enter_frames(params["selector"])
-        return {"value": self.injected.read_all(frame_id, selector, what)}
+        raw = self.injected.read_all(frame_id, selector, what) or []
+        return {"value": ["" if v is None else str(v) for v in raw]}
 
     def op_eval_on_selector_all(self, params: Dict) -> Any:
         return self._eval_on_selector_all(params)
@@ -3160,9 +3342,16 @@ class RouteDispatcher(Dispatcher):
         if body is not None and not params.get("isBase64"):
             import base64 as _b64
             body = _b64.b64encode(str(body).encode("utf-8")).decode("ascii")
+        status = int(params.get("status") or 200)
+        status_text = params.get("statusText")
+        if not status_text:
+            try:
+                status_text = http.HTTPStatus(status).phrase
+            except ValueError:
+                status_text = "OK"
         return self._send("Network.fulfillInterceptedRequest", only_set({
-            "status": params.get("status") or 200,
-            "statusText": params.get("statusText") or "",
+            "status": status,
+            "statusText": status_text,
             "headers": _headers_array(params.get("headers")),
             "base64body": body,
         }))
@@ -3627,7 +3816,10 @@ class PageDispatcher(Dispatcher):
             server, self, self.main_frame_id,
             url=getattr(known, "url", "") or "",
             name=getattr(known, "name", "") or "",
-            load_states=sorted(getattr(known, "states", []) or []) or None,
+            load_states=[
+                s for s in sorted(getattr(known, "states", []) or [])
+                if s in _PLAYWRIGHT_LOAD_STATES
+            ] or None,
             told_commit=self._last_commit(known))
         viewport = self.told_viewport()
         # `pageNumber` is ours, not Playwright's: the number the page's
@@ -3912,6 +4104,8 @@ class PageDispatcher(Dispatcher):
             frame.emit("navigated", {"url": url, "name": name, "newDocument": self.navigation_document(navigation)})
             frame.committed_url = url
         for state in self.CANON_STATES:
+            if state not in _PLAYWRIGHT_LOAD_STATES:
+                continue
             if state in known.states and state not in frame.told_states:
                 frame.emit("loadstate", {"add": state})
             elif state not in known.states and state in frame.told_states and state != "commit":
@@ -4214,7 +4408,7 @@ class PageDispatcher(Dispatcher):
             state = {"load": "load",
                      "DOMContentLoaded": "domcontentloaded"}.get(
                          params.get("name") or "")
-            if state:
+            if state and state in _PLAYWRIGHT_LOAD_STATES:
                 # ⛔ EVERY frame, not only the main one: a child that never
                 # reaches `load` leaves a wait on it hanging forever.
                 self.frame_for(params["frameId"]).emit(
@@ -4271,6 +4465,10 @@ class PageDispatcher(Dispatcher):
                 if resp is not None:
                     resp.protocol_version = (
                         params.get("protocolVersion") or "")
+                    if params.get("rawHeaders"):
+                        resp._headers = _pack_headers(
+                            _headers_array(params.get("rawHeaders"))
+                        )
                 self.context.emit("requestFinished", {
                     "request": request.channel,
                     "response": resp.channel if resp is not None else None,
@@ -4457,7 +4655,10 @@ class PageDispatcher(Dispatcher):
                 self.server, self, frame_id,
                 url=getattr(frame, "url", "") or "",
                 parent_frame=self.frame_for(parent_id) if parent_id else None,
-                load_states=sorted(getattr(frame, "states", []) or []) or ["commit"],
+                load_states=[
+                    s for s in sorted(getattr(frame, "states", []) or [])
+                    if s in _PLAYWRIGHT_LOAD_STATES
+                ] or ["commit"],
                 told_commit=self._last_commit(frame))
             if not made.disposed:
                 self._frames[frame_id] = made
@@ -4501,7 +4702,7 @@ class PageDispatcher(Dispatcher):
         if route.disposed:
             self._let_through(request.request_id)
             return
-        owner.emit("route", {"route": route.channel, "page": self.channel})
+        owner.emit("route", {"route": route.channel})
 
     def _let_through(self, request_id: str) -> None:
         """Release a held request to the network, unchanged.
@@ -4970,7 +5171,12 @@ class PageDispatcher(Dispatcher):
         return self.frame.op_add_style_tag(params)
 
     def op_console_messages(self, params: Dict) -> Any:
-        return {"messages": list(self._console_log)}
+        return {
+            "messages": [
+                {k: v for k, v in entry.items() if k != "page"}
+                for entry in list(self._console_log)
+            ]
+        }
 
     def op_page_errors(self, params: Dict) -> Any:
         return {"errors": [entry["error"] for entry in list(self._error_log)]}
@@ -4997,11 +5203,12 @@ class PageDispatcher(Dispatcher):
         client; interpolating it into the expression would let anything through
         and produce a JavaScript error the caller cannot read.
         """
-        kind = params.get("kind")
-        if kind not in ("localStorage", "sessionStorage"):
+        raw_kind = params.get("kind")
+        kind = _STORAGE_KINDS.get(raw_kind)
+        if kind is None:
             raise ProtocolException(
                 "unknown storage kind %r: the two are localStorage and "
-                "sessionStorage" % kind)
+                "sessionStorage" % (raw_kind,))
         return self.injected.evaluate_in_caller(
             self.frame.frame_id, code % ((kind,) + args))
 
@@ -5707,7 +5914,6 @@ class BrowserContextDispatcher(Dispatcher):
         tracing = TracingDispatcher(server, browser)
         request_context = APIRequestContextDispatcher(
             server, browser, {"tracing": tracing.channel})
-        request_context.adopt(tracing)
         super().__init__(server, browser, {
             "debugger": debugger.channel,
             "requestContext": request_context.channel,
@@ -6061,7 +6267,17 @@ class BrowserContextDispatcher(Dispatcher):
         # client can ask for a subset, and pretending to honour that by
         # clearing everything would be worse than refusing - so the filtered
         # form is refused and the unfiltered one works.
-        if any(params.get(k) for k in ("name", "domain", "path")):
+        if any(
+            params.get(k)
+            for k in (
+                "name",
+                "nameRegexSource",
+                "domain",
+                "domainRegexSource",
+                "path",
+                "pathRegexSource",
+            )
+        ):
             raise ProtocolException(
                 "clear_cookies() with a filter is not supported: the engine "
                 "command clears the whole context, and quietly clearing more "
@@ -6072,7 +6288,9 @@ class BrowserContextDispatcher(Dispatcher):
     def op_grant_permissions(self, params: Dict) -> Any:
         self._browser_send("Browser.grantPermissions",
                            {"origin": params.get("origin") or "*",
-                            "permissions": _engine_permissions(params.get("permissions") or [])})
+                            "permissions": _engine_permissions(
+                                params.get("permissions") or [],
+                                browser_name=self.browser.browser_name)})
         return None
 
     def op_clear_permissions(self, params: Dict) -> Any:
@@ -6178,7 +6396,7 @@ class BrowserContextDispatcher(Dispatcher):
 # The value Playwright's client sends for "this option is not overridden".
 NO_OVERRIDE = "no-override"
 # The context options whose enum the engine does not extend with it.
-NO_OVERRIDE_OPTIONS = ("colorScheme", "reducedMotion", "forcedColors")
+NO_OVERRIDE_OPTIONS = ("colorScheme", "reducedMotion", "forcedColors", "contrast")
 
 
 class BrowserDispatcher(Dispatcher):
@@ -7118,6 +7336,7 @@ class BrowserDispatcher(Dispatcher):
         ("colorScheme", "Browser.setColorScheme", "colorScheme"),
         ("reducedMotion", "Browser.setReducedMotion", "reducedMotion"),
         ("forcedColors", "Browser.setForcedColors", "forcedColors"),
+        ("contrast", "Browser.setContrast", "contrast"),
         ("userAgent", "Browser.setUserAgentOverride", "userAgent"),
     )
 
@@ -7301,7 +7520,22 @@ class BrowserDispatcher(Dispatcher):
             # accident that works until somebody tightens that condition.
             self._context_send("Browser.grantPermissions",
                            {"browserContextId": context_id, "origin": "*",
-                            "permissions": _engine_permissions(permissions)})
+                            "permissions": _engine_permissions(
+                                permissions, browser_name=self.browser_name)})
+        storage_state = params.get("storageState")
+        if isinstance(storage_state, dict):
+            if storage_state.get("origins"):
+                raise ProtocolException(
+                    "new_context(storage_state=...) with per-origin localStorage "
+                    "is not implemented: restoring only the cookies would look "
+                    "like it worked and leave half the session missing. Use "
+                    "page.evaluate on each origin, or open an issue")
+            cookies = storage_state.get("cookies") or []
+            if cookies:
+                self._context_send(
+                    "Browser.setCookies",
+                    {"browserContextId": context_id, "cookies": cookies},
+                )
         viewport = None if _context_has_no_viewport(params) else params.get("viewport")
         if viewport:
             # ⛔ `screen` is a SEPARATE option from `viewport` and rides in
@@ -7887,4 +8121,3 @@ class JugglerServer(Server):
                          "utils": utils.channel},
             guid="Playwright")
         return {"playwright": playwright.channel}
-

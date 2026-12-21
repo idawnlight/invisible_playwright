@@ -702,6 +702,10 @@ scheme["BrowserNewContextParams"] = t_object(
             {
                 "width": t_int,
                 "height": t_int,
+            },
+            # MODIFIED by invisible_playwright: allow the session's declared-default viewport marker.
+            {
+                "isDeclaredDefault": t_boolean,
             }
         ),
         "screen": t_object(
@@ -828,6 +832,10 @@ scheme["BrowserNewContextForReuseParams"] = t_object(
             {
                 "width": t_int,
                 "height": t_int,
+            },
+            # MODIFIED by invisible_playwright: allow the session's declared-default viewport marker.
+            {
+                "isDeclaredDefault": t_boolean,
             }
         ),
         "screen": t_object(
@@ -1645,6 +1653,10 @@ scheme["BrowserTypeLaunchPersistentContextParams"] = t_object(
             {
                 "width": t_int,
                 "height": t_int,
+            },
+            # MODIFIED by invisible_playwright: allow the session's declared-default viewport marker.
+            {
+                "isDeclaredDefault": t_boolean,
             }
         ),
         "screen": t_object(

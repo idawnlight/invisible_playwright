@@ -10,6 +10,7 @@ import base64
 import collections
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+import http
 import json
 import math
 import os
@@ -301,9 +302,28 @@ _JUGGLER_TO_CDP_PERMISSIONS = {
     "durableStorage": "durableStorage",
     "screen-wake-lock": "wakeLockScreen",
     "wakeLockScreen": "wakeLockScreen",
+    "system-wake-lock": "wakeLockSystem",
     "push": "notifications",
     "clipboard-read": "clipboardReadWrite",
     "clipboard-write": "clipboardSanitizedWrite",
+    "camera": "videoCapture",
+    "microphone": "audioCapture",
+    "midi": "midi",
+    "midi-sysex": "midiSysex",
+    "background-sync": "backgroundSync",
+    "periodic-background-sync": "periodicBackgroundSync",
+    "ambient-light-sensor": "sensors",
+    "accelerometer": "sensors",
+    "gyroscope": "sensors",
+    "magnetometer": "sensors",
+    "accessibility-events": "accessibilityEvents",
+    "payment-handler": "paymentHandler",
+    "storage-access": "storageAccess",
+    "top-level-storage-access": "topLevelStorageAccess",
+    "local-fonts": "localFonts",
+    "idle-detection": "idleDetection",
+    "window-management": "windowManagement",
+    "local-network-access": "localNetworkAccess",
 }
 
 
@@ -1023,6 +1043,7 @@ class _ContextState:
     color_scheme: Optional[str] = None
     reduced_motion: Optional[str] = None
     forced_colors: Optional[str] = None
+    contrast: Optional[str] = None
     user_agent: Optional[str] = None
     extra_headers: Dict[str, str] = field(default_factory=dict)
     offline: bool = False
@@ -1052,8 +1073,10 @@ class _PageSessionState:
     applied_offline: Dict[str, bool] = field(default_factory=dict)
     applied_cache_disabled: Dict[str, bool] = field(default_factory=dict)
     applied_ignore_https: Dict[str, bool] = field(default_factory=dict)
+    applied_bypass_csp: Dict[str, bool] = field(default_factory=dict)
     applied_js_disabled: Dict[str, bool] = field(default_factory=dict)
     applied_sw_bypass: Dict[str, bool] = field(default_factory=dict)
+    applied_geolocation: Dict[str, Optional[Dict[str, Any]]] = field(default_factory=dict)
     fetch_enabled_sessions: set[str] = field(default_factory=set)
     page_init_scripts: List[Dict[str, Any]] = field(default_factory=list)
     # native -> (wrapped_script, ev_name)
@@ -1089,6 +1112,7 @@ class _PageSessionState:
     sent_requests: set[str] = field(default_factory=set)
     unpaused_requests: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     deferred_paused: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    response_extra_headers: Dict[str, List[Dict[str, str]]] = field(default_factory=dict)
     responded_requests: set[str] = field(default_factory=set)
     finished_requests: set[str] = field(default_factory=set)
     completed_req_order: "collections.deque[str]" = field(
@@ -2114,6 +2138,7 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                 state.req_sessions.pop(old_id, None)
                 state.unpaused_requests.pop(old_id, None)
                 state.deferred_paused.pop(old_id, None)
+                state.response_extra_headers.pop(old_id, None)
                 state.sent_requests.discard(old_id)
                 state.responded_requests.discard(old_id)
                 state.finished_requests.discard(old_id)
@@ -2652,12 +2677,13 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
             {"frameId": fid, "parentFrameId": parent_id},
             state.session_id,
         )
+        frame_url = (frame.get("url") or "") + (frame.get("urlFragment") or "")
         self.dispatch_event(
             "Page.navigationCommitted",
             {
                 "frameId": fid,
                 "navigationId": nav_id,
-                "url": frame.get("url") or "about:blank",
+                "url": frame_url or "about:blank",
                 "name": frame.get("name") or "",
             },
             state.session_id,
@@ -3025,21 +3051,27 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
             _emit("Emulation.setUserAgentOverride", ua_params)
         if any(
             v is not None
-            for v in (ctx.color_scheme, ctx.reduced_motion, ctx.forced_colors)
+            for v in (
+                ctx.color_scheme,
+                ctx.reduced_motion,
+                ctx.forced_colors,
+                ctx.contrast,
+            )
         ):
             features = []
-            if ctx.color_scheme is not None:
-                features.append(
-                    {"name": "prefers-color-scheme", "value": ctx.color_scheme}
-                )
-            if ctx.reduced_motion is not None:
-                features.append(
-                    {"name": "prefers-reduced-motion", "value": ctx.reduced_motion}
-                )
-            if ctx.forced_colors is not None:
-                features.append(
-                    {"name": "forced-colors", "value": ctx.forced_colors}
-                )
+            for val, css_name in (
+                (ctx.color_scheme, "prefers-color-scheme"),
+                (ctx.reduced_motion, "prefers-reduced-motion"),
+                (ctx.forced_colors, "forced-colors"),
+                (ctx.contrast, "prefers-contrast"),
+            ):
+                if val is not None:
+                    features.append(
+                        {
+                            "name": css_name,
+                            "value": "" if val in ("null", "no-override") else str(val),
+                        }
+                    )
             _emit("Emulation.setEmulatedMedia", {"features": features})
         if ctx.extra_headers or sid in state.had_extra_headers:
             if ctx.extra_headers:
@@ -3059,22 +3091,27 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                 },
             )
         if ctx.geolocation:
-            _emit(
-                "Emulation.setGeolocationOverride",
-                {
-                    "latitude": ctx.geolocation.get("latitude"),
-                    "longitude": ctx.geolocation.get("longitude"),
-                    "accuracy": ctx.geolocation.get("accuracy", 100),
-                },
-            )
+            acc = ctx.geolocation.get("accuracy")
+            geo_params = {
+                "latitude": ctx.geolocation.get("latitude"),
+                "longitude": ctx.geolocation.get("longitude"),
+                "accuracy": acc if acc is not None else 100,
+            }
+            if state.applied_geolocation.get(sid) != geo_params:
+                state.applied_geolocation[sid] = dict(geo_params)
+                _emit("Emulation.setGeolocationOverride", geo_params)
+        elif state.applied_geolocation.get(sid) is not None:
+            state.applied_geolocation[sid] = None
+            _emit("Emulation.clearGeolocationOverride", {})
         if ctx.ignore_https_errors != state.applied_ignore_https.get(sid, False):
             state.applied_ignore_https[sid] = ctx.ignore_https_errors
             _emit(
                 "Security.setIgnoreCertificateErrors",
                 {"ignore": bool(ctx.ignore_https_errors)},
             )
-        if ctx.bypass_csp:
-            _emit("Page.setBypassCSP", {"enabled": True})
+        if ctx.bypass_csp != state.applied_bypass_csp.get(sid, False):
+            state.applied_bypass_csp[sid] = ctx.bypass_csp
+            _emit("Page.setBypassCSP", {"enabled": bool(ctx.bypass_csp)})
         if ctx.js_disabled != state.applied_js_disabled.get(sid, False):
             state.applied_js_disabled[sid] = ctx.js_disabled
             _emit(
@@ -3934,12 +3971,13 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
             state.committed_nav_loaders.add(nav_id)
             if not frame.get("parentId") and raw_sid == page_sid:
                 state.main_frame_id = fid
+            frame_url = (frame.get("url") or "") + (frame.get("urlFragment") or "")
             self.dispatch_event(
                 "Page.navigationCommitted",
                 {
                     "frameId": fid,
                     "navigationId": nav_id,
-                    "url": frame.get("url") or "",
+                    "url": frame_url,
                     "name": frame.get("name") or "",
                 },
                 page_sid,
@@ -4103,7 +4141,9 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
             if net_id:
                 state.unpaused_requests.pop(net_id, None)
                 state.req_frames[net_id] = (fid, is_nav)
-            nav_id = f"nav-{net_id}" if is_nav else None
+            nav_id = (
+                state.req_loaders.get(net_id) or params.get("networkId") or f"nav-{net_id}"
+            ) if is_nav else None
             if is_nav and nav_id:
                 state.nav_loaders[fid] = nav_id
                 self.dispatch_event(
@@ -4253,8 +4293,16 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                 ):
                     state.attachment_requests.add(req_id)
             headers = [
-                {"name": k, "value": str(v)} for k, v in raw_headers.items()
+                {"name": k, "value": line}
+                for k, v in raw_headers.items()
+                for line in str(v).split("\n")
             ]
+            extra_headers = state.response_extra_headers.pop(req_id, None) if req_id else None
+            if extra_headers:
+                seen_names = {h["name"].lower() for h in headers}
+                for entry in extra_headers:
+                    if entry["name"].lower() not in seen_names:
+                        headers.append(entry)
             j_resp = {
                 "requestId": req_id,
                 "status": int(resp.get("status") or 0),
@@ -4265,7 +4313,36 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                 "remotePort": int(resp.get("remotePort") or 0),
                 "protocolVersion": resp.get("protocol") or "",
             }
+            raw_sec = resp.get("securityDetails")
+            if isinstance(raw_sec, dict):
+                sec_details: Dict[str, Any] = {}
+                for str_key in ("issuer", "protocol", "subjectName"):
+                    val = raw_sec.get(str_key)
+                    if val is not None:
+                        sec_details[str_key] = str(val)
+                for num_key in ("validFrom", "validTo"):
+                    val = raw_sec.get(num_key)
+                    if val is not None and not isinstance(val, bool):
+                        try:
+                            sec_details[num_key] = float(val)
+                        except (TypeError, ValueError):
+                            pass
+                if sec_details:
+                    j_resp["securityDetails"] = sec_details
             self.dispatch_event("Network.responseReceived", j_resp, page_sid)
+            return
+
+        if method == "Network.responseReceivedExtraInfo":
+            if self._lookup_ctx(state.context_id) is None:
+                return
+            req_id = params.get("requestId")
+            extra_raw = params.get("headers") or {}
+            if req_id and isinstance(extra_raw, dict):
+                state.response_extra_headers[req_id] = [
+                    {"name": k, "value": line}
+                    for k, v in extra_raw.items()
+                    for line in str(v).split("\n")
+                ]
             return
 
         if method == "Network.loadingFinished":
@@ -4293,11 +4370,16 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                 if unpaused is not None and req_id not in state.sent_requests:
                     state.sent_requests.add(req_id)
                     self.dispatch_event("Network.requestWillBeSent", unpaused, page_sid)
-            self.dispatch_event(
-                "Network.requestFinished",
-                {"requestId": req_id, "responseEndTime": params.get("timestamp") or 0},
-                page_sid,
+            extra_headers = (
+                state.response_extra_headers.pop(req_id, None) if req_id else None
             )
+            fin_payload: Dict[str, Any] = {
+                "requestId": req_id,
+                "responseEndTime": params.get("timestamp") or 0,
+            }
+            if extra_headers:
+                fin_payload["rawHeaders"] = extra_headers
+            self.dispatch_event("Network.requestFinished", fin_payload, page_sid)
             return
 
         if method == "Network.loadingFailed":
@@ -4513,6 +4595,8 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
             cookies = []
             for c in p.get("cookies") or ():
                 entry = dict(c)
+                if entry.get("expires") is None or entry.get("expires") == -1:
+                    entry.pop("expires", None)
                 has_cross = entry.pop("_crHasCrossSiteAncestor", False)
                 pk = entry.get("partitionKey")
                 if isinstance(pk, str):
@@ -4678,6 +4762,8 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
             ctx.reduced_motion = p.get("reducedMotion")
         elif method == "Browser.setForcedColors":
             ctx.forced_colors = p.get("forcedColors")
+        elif method == "Browser.setContrast":
+            ctx.contrast = p.get("contrast")
         elif method == "Browser.setUserAgentOverride":
             ctx.user_agent = p.get("userAgent")
         elif method == "Browser.setExtraHTTPHeaders":
@@ -4990,18 +5076,20 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
         if method == "Page.setEmulatedMedia":
             media_params: Dict[str, Any] = {}
             if "type" in p and p["type"] is not None:
-                media_params["media"] = p["type"]
+                media_params["media"] = (
+                    "" if p["type"] in ("null", "no-override") else str(p["type"])
+                )
             features = []
             for key, css_name in (
                 ("colorScheme", "prefers-color-scheme"),
                 ("reducedMotion", "prefers-reduced-motion"),
                 ("forcedColors", "forced-colors"),
+                ("contrast", "prefers-contrast"),
             ):
                 if key in p and p[key] is not None:
                     val = "" if p[key] in ("null", "no-override") else str(p[key])
                     features.append({"name": css_name, "value": val})
-            if features:
-                media_params["features"] = features
+            media_params["features"] = features
             for s in [session_id, *list(state.child_sessions)]:
                 try:
                     self._raw.send(
@@ -5682,7 +5770,9 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
             )
             node = desc.get("node") or {}
             cdoc = node.get("contentDocument") or {}
-            cfid = cdoc.get("frameId") or node.get("frameId")
+            cfid = cdoc.get("frameId") or (
+                node.get("frameId") if node.get("nodeType") != 9 else None
+            )
             return {"contentFrameId": cfid} if cfid else {}
 
         if method == "Page.adoptNode":
@@ -5907,10 +5997,17 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                 net_id, state.req_sessions.get(net_id, session_id)
             )
             fetch_id = state.paused_requests.pop(net_id, net_id)
+            status_code = int(p.get("status") or 200)
+            status_text = p.get("statusText")
+            if not status_text:
+                try:
+                    status_text = http.HTTPStatus(status_code).phrase
+                except ValueError:
+                    status_text = "OK"
             fp: Dict[str, Any] = {
                 "requestId": fetch_id,
-                "responseCode": int(p.get("status") or 200),
-                "responsePhrase": p.get("statusText") or "OK",
+                "responseCode": status_code,
+                "responsePhrase": status_text,
                 "responseHeaders": list(p.get("headers") or ()),
             }
             if p.get("base64body") is not None:

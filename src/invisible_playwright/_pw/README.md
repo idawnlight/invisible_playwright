@@ -23,13 +23,15 @@ also where the repository's English gate reads it.
 |---|---|
 | `__main__.py` | prints an explanation to stderr and exits with code 2 (no Node driver subprocess) |
 | `_impl/transport.py` | removes `PipeTransport` and `_driver.py`; keeps `Transport` ABC as the seam for `InProcessTransport` |
-| `_impl/out_of_process.py` | wires `PlaywrightClient` to `invisible_playwright._juggler.transport.make_transport` instead of `PipeTransport` |
+| `_impl/out_of_process.py` | wires `PlaywrightClient` to `invisible_playwright._juggler.transport.make_transport` instead of `PipeTransport`, and stops the client on initialization failure so worker threads and tasks do not leak |
 | `_impl/browser.py` | reserves deterministic page numbers (0, 1, 2, ...) at call time before the first `await` |
 | `_impl/browser_context.py` | attaches the client-reserved `pageNumber` to `newPage` requests and preserves the client-side dialog auto-answer note |
-| `_impl/connection.py` | rejects the awaiting command callback if reply validation or dispatch fails instead of deadlocking the caller |
+| `_impl/connection.py` | registers callbacks before `onmessage()`, handles `id == 0` and error replies strictly, preserves the first event-listener error across internal calls, rejects callbacks on reply validation failure, and closes the connection on incoming protocol/schema/binding errors so active waiters fail fast |
+| `_impl/waiter.py` | rejects active waiters immediately when the connection closes (such as on a protocol or schema error) |
+| `_impl/connect.py` | formats local `Error` names safely when `e.name` is `None` and closes the connection before closing the transport |
 | `_impl/playwright.py` | keeps Firefox and Chromium active and refuses `webkit` with a `ValueError` |
 | `_impl/frame.py`, `_impl/page.py`, `_impl/locator.py` | preserves `isolated` on `evaluate` / `evaluate_handle`, public `evaluate_read`, and repeatable `readAll` for `Locator.all_inner_texts` / `all_text_contents` |
-| `_impl/protocol/validator.py`, `_impl/protocol_channels.py`, `_impl/_protocol.py` | declares the fork wire extensions (`pageNumber`, `isolated`, `repeatable`, `readAll`, `humanise`) so strict protocol validation accepts them |
+| `_impl/protocol/validator.py`, `_impl/protocol_channels.py`, `_impl/_protocol.py` | declares the fork wire extensions (`pageNumber`, `isolated`, `repeatable`, `readAll`, `humanise`, `viewport.isDeclaredDefault`) so strict protocol validation accepts them |
 | `sync_api/_generated.py`, `async_api/_generated.py` | exposes `isolated` and `evaluate_read` on `Page` / `Frame`, and raises `NotImplementedError` on `Playwright.webkit` |
 
 Everything else is upstream, byte for byte.

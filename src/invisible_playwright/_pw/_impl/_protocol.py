@@ -719,7 +719,12 @@ COMMANDS: Dict[str, Dict[str, Dict[str, Any]]] = {
             "noDefaultViewport": "boolean?",
             "viewport": {
                 "type": "object?",
-                "properties": {"width": "int", "height": "int"},
+                # MODIFIED by invisible_playwright: allow the session's declared-default viewport marker.
+                "properties": {
+                    "width": "int",
+                    "height": "int",
+                    "isDeclaredDefault": "boolean?",
+                },
             },
             "screen": {
                 "type": "object?",
@@ -848,7 +853,12 @@ COMMANDS: Dict[str, Dict[str, Dict[str, Any]]] = {
             "noDefaultViewport": "boolean?",
             "viewport": {
                 "type": "object?",
-                "properties": {"width": "int", "height": "int"},
+                # MODIFIED by invisible_playwright: allow the session's declared-default viewport marker.
+                "properties": {
+                    "width": "int",
+                    "height": "int",
+                    "isDeclaredDefault": "boolean?",
+                },
             },
             "screen": {
                 "type": "object?",
@@ -1186,7 +1196,12 @@ COMMANDS: Dict[str, Dict[str, Dict[str, Any]]] = {
             "noDefaultViewport": "boolean?",
             "viewport": {
                 "type": "object?",
-                "properties": {"width": "int", "height": "int"},
+                # MODIFIED by invisible_playwright: allow the session's declared-default viewport marker.
+                "properties": {
+                    "width": "int",
+                    "height": "int",
+                    "isDeclaredDefault": "boolean?",
+                },
             },
             "screen": {
                 "type": "object?",
@@ -1396,21 +1411,11 @@ COMMANDS: Dict[str, Dict[str, Dict[str, Any]]] = {
             "expression": "string",
             "isFunction": "boolean?",
             "arg": "SerializedArgument",
-            # MODIFIED by invisible_playwright: isolated world and repeatable read.
-            "isolated": "boolean?",
-            "repeatable": "boolean?",
         },
         "evaluateExpressionHandle": {
             "expression": "string",
             "isFunction": "boolean?",
             "arg": "SerializedArgument",
-            # MODIFIED by invisible_playwright: isolated world flag.
-            "isolated": "boolean?",
-        },
-        # MODIFIED by invisible_playwright: server repeatable `readAll`.
-        "readAll": {
-            "selector": "string",
-            "what": {"type": "enum", "literals": ["innerText", "textContent"]},
         },
         "updateSubscription": {
             "event": {"type": "enum", "literals": ["console"]},
@@ -1539,11 +1544,21 @@ COMMANDS: Dict[str, Dict[str, Dict[str, Any]]] = {
             "expression": "string",
             "isFunction": "boolean?",
             "arg": "SerializedArgument",
+            # MODIFIED by invisible_playwright: isolated world and repeatable read.
+            "isolated": "boolean?",
+            "repeatable": "boolean?",
         },
         "evaluateExpressionHandle": {
             "expression": "string",
             "isFunction": "boolean?",
             "arg": "SerializedArgument",
+            # MODIFIED by invisible_playwright: isolated world flag.
+            "isolated": "boolean?",
+        },
+        # MODIFIED by invisible_playwright: server repeatable `readAll`.
+        "readAll": {
+            "selector": "string",
+            "what": {"type": "enum", "literals": ["innerText", "textContent"]},
         },
         "fill": {
             "selector": "string",

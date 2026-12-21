@@ -31,7 +31,15 @@ from invisible_playwright._juggler.transport import make_transport
 
 async def start() -> Tuple[Playwright, "PlaywrightClient"]:
     client = PlaywrightClient()
-    playwright = await client._playwright
+    # MODIFIED by invisible_playwright: stop the client if initialization fails
+    # so worker threads and reader tasks are never leaked.
+    try:
+        playwright = await client._playwright
+    except BaseException:
+        if not client._playwright.done():
+            client._playwright.cancel()
+        await client.stop()
+        raise
     return playwright, client
 
 
@@ -41,6 +49,7 @@ class PlaywrightClient:
         # playwright/sync_api/_context_manager.py.
         loop = asyncio.get_running_loop()
         self._close_promise: "asyncio.Future[None]" = loop.create_future()
+        self._reader_started = False
         connection = Connection(loop, dispatcher_fiber=dispatcher_fiber)
         # MODIFIED by invisible_playwright: the transport is the in-process
         # server, from `make_transport` (`_juggler/transport.py`).
@@ -63,11 +72,13 @@ class PlaywrightClient:
     async def _run(self, connection: Connection) -> Playwright:
         try:
             await self._transport.connect()
-        except Exception:
+        except BaseException:
             # Python: the driver did not start, so stop() has nothing to wait for.
-            self._close_promise.set_result(None)
+            if not self._close_promise.done():
+                self._close_promise.set_result(None)
             raise
         reader = asyncio.ensure_future(self._transport.run())
+        self._reader_started = True
 
         def on_close(reader: "asyncio.Future[None]") -> None:
             # Python: reads the error of the reader, so that asyncio does not log it
@@ -91,6 +102,10 @@ class PlaywrightClient:
         return next(iter(done)).result()
 
     async def stop(self) -> None:
+        # MODIFIED by invisible_playwright: settle _close_promise if stop() runs
+        # before the reader task was created.
         if not self._close_promise.done():
             self._transport.request_stop()
+            if not self._reader_started:
+                self._close_promise.set_result(None)
         await self._close_promise

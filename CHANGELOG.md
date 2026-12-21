@@ -4,6 +4,20 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.65.2] - 2026-12-21
+
+### Fixed
+- **Eliminated Firefox `mousedown/mouseup landed on html` infobar race (`invisible_core==162.89.1`)**:
+  - Updated `termsofuse.acceptedDate` past Mozilla's Dec 2026 Nimbus Privacy Notice infobar cutoff (`updated-privacy-notice-notification-dec-2026`) and added a non-aging UTC-hour safeguard in `write_user_js`, eliminating the 40 px animated infobar that shifted `<browser>.getBoundingClientRect().top` mid-click.
+- **Exhaustive Playwright 1.66.1 protocol, schema, dispatch, and CDP bridge fixes (`_juggler/server.py`, `_cdp/bridge.py`, `_pw/_impl/`)**:
+  - Filtered Puppeteer-only `"networkidle2"` out of `FrameInitializer.loadStates` and `FrameLoadstateEvent` so `Frame.__create__` never triggers `ValidationError: loadStates[4]` or `Object with guid ... was not bound`.
+  - Mapped Playwright 1.66.1 `kind="local"|"session"` in `PageDispatcher._storage` (`page.local_storage.*` / `page.session_storage.*`).
+  - Declared optional `viewport.isDeclaredDefault` in `validator.py` and `_protocol.py` (preventing silent `t_object` stripping) and moved fork `Frame` extension specs onto `Frame`.
+  - Hardened `Connection.dispatch`, `Waiter`, `connect.py`, and `out_of_process.py` so protocol/schema/binding errors fail fast instead of deadlocking active waiters, first errors are preserved without consumption by internal calls, and failed startup tears down cleanly.
+  - Coerced `None -> ""` in `FrameDispatcher.op_read_all` (`locator.all_inner_texts()` on SVG/MathML); honored `storageState` in `new_context()`; fixed primitive `ElementHandle.get_property` / `get_properties`; refused regex filters in `clear_cookies()`; forwarded `referer` on `goto()`; made `_engine_permissions` browser-aware for Chromium; forwarded Chromium `securityDetails`, multi-value `\n`-split headers (`Network.responseReceivedExtraInfo`), `#fragment` URLs, `set_geolocation(None)` (`Emulation.clearGeolocationOverride`), `contrast` & `emulate_media` resets, `route.fulfill` standard `HTTPStatus` phrases, `Browser.setCookies` session-cookie `expires=-1` stripping, `ControlOrMeta`, `query_selector(strict=True)`, Chromium `to_have_js_property` expandos, `setBypassCSP(False)`, and `Document` `describeNode` `frameId`.
+  - Eliminated early-event main-frame race in `tests/test_juggler_posix_pipe.py`.
+- **Verified full local `e2e.yml` suite**: `1,155 + 27 = 1,182 passed, 0 failed, 0 errors` with zero reruns and `PW_CHECK_PROTOCOL=1`.
+
 ## [0.65.1] - 2026-12-21
 
 ### Fixed

@@ -181,8 +181,6 @@ def test_adopt_is_one_wire_call_for_both_crossings(element, into, expected):
 def test_resolve_selector_returns_child_channel_and_tail(page):
     page.frame.enter_frames = Mock(return_value=("widget", "#target"))
     assert page.frame.op_resolve_selector({"selector": "compound"}) == {
-        "frame": page.frame_for("widget").channel,
-        "selector": "#target",
         "resolvedSelector": "#target",
     }
 

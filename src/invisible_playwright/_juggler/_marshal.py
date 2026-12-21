@@ -182,12 +182,16 @@ def _headers_array(raw) -> List[Dict[str, str]]:
     a caller-built dict cannot slip through.
     """
     if isinstance(raw, dict):
-        return [{"name": k, "value": str(v)} for k, v in raw.items()]
+        return [
+            {"name": k, "value": line}
+            for k, v in raw.items()
+            for line in str(v).split("\n")
+        ]
     out = []
     for entry in raw or []:
         if isinstance(entry, dict) and "name" in entry:
-            out.append({"name": entry["name"],
-                        "value": str(entry.get("value", ""))})
+            for line in str(entry.get("value", "")).split("\n"):
+                out.append({"name": entry["name"], "value": line})
     return out
 
 

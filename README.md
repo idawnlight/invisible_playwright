@@ -13,7 +13,7 @@ native stealth browser engines:
   `llvmpipe` WebGL1/2 parameters while driving `--remote-debugging-pipe` with
   `navigator.webdriver === false` and zero `Runtime.enable` leaks.
 
-This release pairs `invisible_core 162.89.0` with `invisible_playwright 0.65.1`
+This release pairs `invisible_core 162.89.1` with `invisible_playwright 0.65.2`
 and bundles the Playwright Python 1.66.1 client (both `sync_api` and `async_api`).
 
 ## Install
@@ -30,8 +30,8 @@ python3 -m venv .venv
 . .venv/bin/activate
 python -m pip install --upgrade pip
 python -m pip install \
-  "invisible-core @ git+https://github.com/idawnlight/invisible_core.git@v162.89.0" \
-  "invisible-playwright @ git+https://github.com/idawnlight/invisible_playwright.git@v0.65.1"
+  "invisible-core @ git+https://github.com/idawnlight/invisible_core.git@v162.89.1" \
+  "invisible-playwright @ git+https://github.com/idawnlight/invisible_playwright.git@v0.65.2"
 ```
 
 See [the installation guide](docs/installation.md) for Ubuntu/Linux system

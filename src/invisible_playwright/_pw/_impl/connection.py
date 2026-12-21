@@ -135,6 +135,8 @@ class Connection(EventEmitter):
         dispatcher_fiber: Any = None,
     ) -> None:
         super().__init__()
+        # MODIFIED by invisible_playwright: concurrent waiters listen for connection close.
+        self.set_max_listeners(0)
         # Python: the event loop that this connection and its objects run in, and
         # under the sync API the greenlet that runs the loop (None under the async
         # API), see playwright/sync_api/_context_manager.py.
@@ -217,7 +219,9 @@ class Connection(EventEmitter):
             )
         # Python: the next API call raises the error of an event listener, as the
         # Python client always has; an unhandled rejection crashes Node.js.
-        if self._error and method != "__waitInfo__":
+        # MODIFIED by invisible_playwright: do not consume listener errors on
+        # internal or fire-and-forget protocol calls.
+        if self._error and not options.get("internal") and method != "__waitInfo__":
             error = self._error
             self._error = None
             raise error
@@ -260,12 +264,20 @@ class Connection(EventEmitter):
             check_message(type, method, params, metadata, self._type_of_guid)
         # We need to exit zones before calling into the server, otherwise
         # when we receive events from the server, we would be in an API zone.
-        empty_zone.run(lambda: self.onmessage({**message, "metadata": metadata}))
         # Fire-and-forget: server intentionally never replies to __waitInfo__.
+        # MODIFIED by invisible_playwright: register the callback before calling
+        # onmessage() so synchronous replies always find it, and clean up if
+        # onmessage() raises.
         if method == "__waitInfo__":
+            empty_zone.run(lambda: self.onmessage({**message, "metadata": metadata}))
             return completed(None)
         future = self._loop.create_future()
         self._callbacks[id] = _Callback(future, options.get("title"), type, method)
+        try:
+            empty_zone.run(lambda: self.onmessage({**message, "metadata": metadata}))
+        except BaseException:
+            self._callbacks.pop(id, None)
+            raise
 
         # Python: cancelling the task that awaits the call aborts it, as an aborted
         # signal does upstream.
@@ -290,7 +302,10 @@ class Connection(EventEmitter):
         # last-resort handler of logging, and a test runner keeps it in the log of
         # the test.
         _logger.error("Error occurred in event listener", exc_info=error)
-        self._error = error
+        # MODIFIED by invisible_playwright: keep the first listener error so
+        # cascading errors cannot overwrite the root cause.
+        if self._error is None:
+            self._error = error
 
     def _type_of_guid(self, guid: str) -> Optional[str]:
         # Python: for the protocol check.
@@ -309,18 +324,23 @@ class Connection(EventEmitter):
         error = message.get("error")
         error_details = message.get("errorDetails")
         log = message.get("log")
-        if id:
+        # MODIFIED by invisible_playwright: check `id is not None` so call id 0
+        # is treated as a reply, treat any error payload as an error, and fail
+        # fast by closing the connection on unknown command replies.
+        if id is not None:
             if debug_logger.is_enabled("channel"):
                 debug_logger.log("channel", "<RECV " + json.dumps(message))
             callback = self._callbacks.get(id)
             if not callback:
-                raise Error(f"Cannot find command to respond: {id}")
+                err = Error(f"Cannot find command to respond: {id}")
+                self.close(f"Protocol error: {err}")
+                raise err
             del self._callbacks[id]
             # MODIFIED by invisible_playwright: reject the awaiting callback on
             # reply validation or dispatch failure instead of leaking out of
             # dispatch() and deadlocking the caller.
             try:
-                if error and not result:
+                if error:
                     parsed_error = parse_error(error)
                     parsed_error._log = log or []
                     parsed_error = cast(
@@ -348,31 +368,38 @@ class Connection(EventEmitter):
 
         if debug_logger.is_enabled("channel"):
             debug_logger.log("channel", "<EVENT " + json.dumps(message))
-        if method == "__create__":
-            assert params is not None
-            self._create_remote_object(
-                guid, params["type"], params["guid"], params["initializer"]
-            )
-            return
+        # MODIFIED by invisible_playwright: distinguish protocol/schema/binding
+        # errors during object lifecycle and event validation from user event
+        # listener exceptions, closing the connection so active waiters fail fast.
+        try:
+            if method == "__create__":
+                assert params is not None
+                self._create_remote_object(
+                    guid, params["type"], params["guid"], params["initializer"]
+                )
+                return
 
-        object = self._objects.get(guid or "")
-        if not object:
-            raise Error(f'Cannot find object to "{method}": {guid}')
+            object = self._objects.get(guid or "")
+            if not object:
+                raise Error(f'Cannot find object to "{method}": {guid}')
 
-        if method == "__adopt__":
-            assert params is not None
-            child = self._objects.get(params["guid"])
-            if not child:
-                raise Error(f"Unknown new child: {params['guid']}")
-            object._adopt(child)
-            return
+            if method == "__adopt__":
+                assert params is not None
+                child = self._objects.get(params["guid"])
+                if not child:
+                    raise Error(f"Unknown new child: {params['guid']}")
+                object._adopt(child)
+                return
 
-        if method == "__dispose__":
-            object._dispose((params or {}).get("reason"))
-            return
+            if method == "__dispose__":
+                object._dispose((params or {}).get("reason"))
+                return
 
-        validator = find_validator(object._type, method or "", "Event")
-        params = validator(params, "", self._validator_from_wire_context())
+            validator = find_validator(object._type, method or "", "Event")
+            params = validator(params, "", self._validator_from_wire_context())
+        except Exception as exc:
+            self.close(f"Protocol error: {exc}")
+            raise
         if not self._dispatcher_fiber:
             cast(Any, object._channel).emit(method, params)
             return
@@ -388,9 +415,10 @@ class Connection(EventEmitter):
         if self._closed_error:
             return
         self._closed_error = TargetClosedError(cause)
-        for callback in self._callbacks.values():
-            callback.reject(self._closed_error)
+        callbacks = list(self._callbacks.values())
         self._callbacks.clear()
+        for callback in callbacks:
+            callback.reject(self._closed_error)
         self.emit("close")
 
     def _validator_from_wire_context(self) -> ValidatorContext:
