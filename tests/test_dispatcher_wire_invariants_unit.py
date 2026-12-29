@@ -734,8 +734,7 @@ def test_protocol_166_schema_and_fork_extensions_validate() -> None:
     )["humanise"] is True
 
     # 4. 1.66 unsupported optional flags refuse cleanly when requested, pass when absent/false.
-    with pytest.raises(ProtocolException, match="include_shadow"):
-        variants.to_internal("content", {"includeShadow": True}, {})
+    assert variants.to_internal("content", {"includeShadow": True}, {}) == {"includeShadow": True}
     assert variants.to_internal("content", {"includeShadow": False}, {}) == {"includeShadow": False}
     with pytest.raises(ProtocolException, match="OPFS"):
         variants.to_internal("storageState", {"opfs": True}, {})

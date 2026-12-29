@@ -352,9 +352,13 @@ class Connection(EventEmitter):
                     details_validator = maybe_find_validator(
                         callback.type, callback.method, "ErrorDetails"
                     )
-                    if details_validator:
+                    # MODIFIED by invisible_playwright: only populate _details when
+                    # the server actually attached errorDetails, so plain
+                    # ProtocolException errors in Frame.expect propagate instead of
+                    # being swallowed into `Actual value: None`.
+                    if details_validator and error_details is not None:
                         parsed_error._details = details_validator(
-                            error_details or {}, "", self._validator_from_wire_context()
+                            error_details, "", self._validator_from_wire_context()
                         )
                     callback.reject(parsed_error)
                 else:

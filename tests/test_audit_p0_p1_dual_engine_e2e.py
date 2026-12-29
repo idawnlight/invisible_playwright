@@ -188,13 +188,15 @@ def test_p0_p1_dual_engine_core_fixes(
             else:
                 assert x_multi_values in (["v1", "v2"], ["v1, v2"]), x_multi_values
 
-            # P1-2: context.clear_cookies(name=re.compile(...)) refuses instead of wiping cookies
+            # P1-2: context.clear_cookies(name=re.compile(...)) selectively deletes ONLY matching cookies
             cookies_before = {c["name"]: c for c in ctx.cookies()}
             assert "mc_one" in cookies_before and "mc_two" in cookies_before
-            with pytest.raises(Error, match="whole context"):
-                ctx.clear_cookies(name=re.compile(r"^mc_"))
+            ctx.clear_cookies(name=re.compile(r"^mc_two$"))
             cookies_after = {c["name"]: c for c in ctx.cookies()}
-            assert "mc_one" in cookies_after and "mc_two" in cookies_after
+            assert "mc_one" in cookies_after and "mc_two" not in cookies_after
+            ctx.add_cookies([cookies_before["mc_two"]])
+            cookies_restored = {c["name"]: c for c in ctx.cookies()}
+            assert "mc_one" in cookies_restored and "mc_two" in cookies_restored
 
             # P0-5 & P1-7: new_context(storage_state=...) + cookies() -> add_cookies() session cookie round-trip
             state = ctx.storage_state()

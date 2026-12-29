@@ -1,0 +1,156 @@
+{
+  "playwright_version": "1.66.1",
+  "upstream_commit": "fd003768bd6f407ff2a9b9625df072d759031af7",
+  "description": "Official dual-engine Playwright v1.66.1 TCK manifest for invisible_playwright. curated_sync_files contains tests/sync/ files verified 100% zero-failure, zero-error, and DPR-seed-deterministic on both Firefox and Chromium.",
+  "curated_sync_files": [
+    "tests/sync/library/test_beforeunload.py",
+    "tests/sync/library/test_browser.py",
+    "tests/sync/library/test_browsercontext_base_url.py",
+    "tests/sync/library/test_browsercontext_clearcookies.py",
+    "tests/sync/library/test_browsercontext_dsf.py",
+    "tests/sync/library/test_browsercontext_network_event.py",
+    "tests/sync/library/test_browsercontext_set_extra_http_headers.py",
+    "tests/sync/library/test_browsercontext_strict.py",
+    "tests/sync/library/test_ignorehttpserrors.py",
+    "tests/sync/library/test_shared_worker.py",
+    "tests/sync/page/test_elementhandle_eval_on_selector.py",
+    "tests/sync/page/test_elementhandle_misc.py",
+    "tests/sync/page/test_elementhandle_press.py",
+    "tests/sync/page/test_elementhandle_scroll_into_view.py",
+    "tests/sync/page/test_elementhandle_type.py",
+    "tests/sync/page/test_eval_on_selector.py",
+    "tests/sync/page/test_eval_on_selector_all.py",
+    "tests/sync/page/test_expect_to_have_accessible.py",
+    "tests/sync/page/test_expect_to_have_text.py",
+    "tests/sync/page/test_expect_to_have_value.py",
+    "tests/sync/page/test_frame_evaluate.py",
+    "tests/sync/page/test_jshandle_evaluate.py",
+    "tests/sync/page/test_jshandle_properties.py",
+    "tests/sync/page/test_locator_element_handle.py",
+    "tests/sync/page/test_locator_evaluate.py",
+    "tests/sync/page/test_locator_is_visible.py",
+    "tests/sync/page/test_locator_list.py",
+    "tests/sync/page/test_network_post_data.py",
+    "tests/sync/page/test_page_aria_snapshot.py",
+    "tests/sync/page/test_page_aria_snapshot_ai.py",
+    "tests/sync/page/test_page_cache_storage.py",
+    "tests/sync/page/test_page_evaluate_callback.py",
+    "tests/sync/page/test_page_evaluate_handle.py",
+    "tests/sync/page/test_page_goto.py",
+    "tests/sync/page/test_page_localstorage.py",
+    "tests/sync/page/test_page_network_sizes.py",
+    "tests/sync/page/test_page_request_fallback.py",
+    "tests/sync/page/test_page_set_content.py",
+    "tests/sync/page/test_page_set_extra_http_headers.py",
+    "tests/sync/page/test_page_strict.py",
+    "tests/sync/page/test_page_transition.py",
+    "tests/sync/page/test_page_wait_for_url.py",
+    "tests/sync/page/test_queryselector.py",
+    "tests/sync/page/test_selectors_get_by.py",
+    "tests/sync/page/test_selectors_role.py",
+    "tests/sync/page/test_to_match_aria_snapshot.py",
+    "tests/sync/python/test_assertions.py",
+    "tests/sync/python/test_browsercontext_request_intercept.py",
+    "tests/sync/python/test_locator_get_by.py"
+  ],
+  "excluded_categories": {
+    "perimeter": {
+      "description": "Features intentionally refused by src/invisible_playwright/_juggler/perimeter.py (HAR, tracing, video/recorder overlays, clock, CDP sessions, APIRequestContext/fetch, WebAuthn, mobile device presets, WebSocket routing, locator handlers, client certificates, debugger, highlight, ariaSnapshotJSON, PDF, WebMCP).",
+      "files": [
+        "tests/sync/library/chromium/test_connect_over_cdp.py",
+        "tests/sync/library/chromium/test_session.py",
+        "tests/sync/library/chromium/test_tracing.py",
+        "tests/sync/library/test_browsercontext_device.py",
+        "tests/sync/library/test_browsercontext_fetch.py",
+        "tests/sync/library/test_browsercontext_fetch_algorithms.py",
+        "tests/sync/library/test_browsercontext_fetch_happy_eyeballs.py",
+        "tests/sync/library/test_browsercontext_har.py",
+        "tests/sync/library/test_browsercontext_viewport_mobile.py",
+        "tests/sync/library/test_browsercontext_webauthn.py",
+        "tests/sync/library/test_client_certificates.py",
+        "tests/sync/library/test_debugger.py",
+        "tests/sync/library/test_fetch_proxy.py",
+        "tests/sync/library/test_global_fetch.py",
+        "tests/sync/library/test_global_fetch_cookie.py",
+        "tests/sync/library/test_har.py",
+        "tests/sync/library/test_har_websocket.py",
+        "tests/sync/library/test_locator_highlight.py",
+        "tests/sync/library/test_page_clock.py",
+        "tests/sync/library/test_page_clock_frozen.py",
+        "tests/sync/library/test_pdf.py",
+        "tests/sync/library/test_route_web_socket.py",
+        "tests/sync/library/test_screencast_actions.py",
+        "tests/sync/library/test_screencast_overlay.py",
+        "tests/sync/library/test_tracing.py",
+        "tests/sync/library/test_video.py",
+        "tests/sync/library/test_webmcp.py",
+        "tests/sync/library/test_webmcp_disabled.py",
+        "tests/sync/page/test_locator_highlight.py",
+        "tests/sync/page/test_page_add_locator_handler.py",
+        "tests/sync/page/test_page_aria_snapshot_json.py",
+        "tests/sync/python/test_tracing.py",
+        "tests/sync/python/test_video.py"
+      ]
+    },
+    "node_driver_and_harness_only": {
+      "description": "Tests that require the removed upstream Node driver server, remote browserServer WebSocket endpoints, Selenium Grid, OS signal forwarding, or upstream launcher fixtures.",
+      "files": [
+        "tests/sync/library/chromium/test_extensions.py",
+        "tests/sync/library/chromium/test_launcher.py",
+        "tests/sync/library/firefox/test_launcher.py",
+        "tests/sync/library/test_browser_server.py",
+        "tests/sync/library/test_browsertype_connect.py",
+        "tests/sync/library/test_browsertype_launch_selenium.py",
+        "tests/sync/library/test_launcher.py",
+        "tests/sync/library/test_multiclient.py",
+        "tests/sync/library/test_signals.py",
+        "tests/sync/python/test_browsertype_connect.py"
+      ]
+    },
+    "stealth_contracts": {
+      "description": "Tests whose upstream assertions intentionally conflict with invisible_playwright stealth invariants: custom selectors.register refusal, zero-touch desktop profiles (hasTouch/tap()), popup blocker on script-initiated evaluate(window.open), S11 bypass_csp preserving page inline CSP, and seed-randomized DPR golden screenshots.",
+      "subcategories": {
+        "selectors_register": [
+          "tests/sync/library/test_selectors_register.py",
+          "tests/sync/page/test_selectors_register.py"
+        ],
+        "zero_touch_desktop_profile": [
+          "tests/sync/library/test_capabilities.py",
+          "tests/sync/library/test_locator_dispatchevent_touch.py",
+          "tests/sync/library/test_tap.py"
+        ],
+        "popup_blocker_on_evaluate_window_open": [
+          "tests/sync/library/test_popup.py",
+          "tests/sync/page/test_page_event_popup.py"
+        ],
+        "bypass_csp_preserves_page_inline_csp_s11": [
+          "tests/sync/library/test_browsercontext_csp.py"
+        ],
+        "dpr_seed_sensitive_golden_screenshots": [
+          "tests/sync/library/test_screenshot.py",
+          "tests/sync/page/test_elementhandle_screenshot.py",
+          "tests/sync/page/test_page_screenshot.py"
+        ]
+      },
+      "files": [
+        "tests/sync/library/test_browsercontext_csp.py",
+        "tests/sync/library/test_capabilities.py",
+        "tests/sync/library/test_locator_dispatchevent_touch.py",
+        "tests/sync/library/test_popup.py",
+        "tests/sync/library/test_screenshot.py",
+        "tests/sync/library/test_selectors_register.py",
+        "tests/sync/library/test_tap.py",
+        "tests/sync/page/test_elementhandle_screenshot.py",
+        "tests/sync/page/test_page_event_popup.py",
+        "tests/sync/page/test_page_screenshot.py",
+        "tests/sync/page/test_selectors_register.py"
+      ]
+    },
+    "timing_sensitive_under_parallel_load": {
+      "description": "Files that pass in isolation but exhibit non-deterministic Firefox Juggler parent/content IPC races (frameDetached / navigationCommitted frame name delivery in test_FR_029 and test_FR_032) under 8-worker parallel load; tracked by the full ratchet baseline rather than the zero-flake curated gate.",
+      "files": [
+        "tests/sync/page/test_frame_hierarchy.py"
+      ]
+    }
+  }
+}

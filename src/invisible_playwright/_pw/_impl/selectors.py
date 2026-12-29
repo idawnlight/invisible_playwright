@@ -52,28 +52,14 @@ class Selectors:
         path: Optional[Union[str, Path]],
         content_script: Optional[bool],
     ) -> None:
-        if any(engine["name"] == name for engine in self._selector_engines):
-            # Python: the message names the Python class, Selectors, as the tests
-            # expect.
-            raise Error(
-                f'Selectors.register: "{name}" selector engine has been already registered'
-            )
-
-        # Python: script and path are the { content, path } form of upstream.
-        source = await evaluation_script(
-            {"content": script, "path": path}, add_source_url=False
+        # MODIFIED by invisible_playwright: custom selector engines are fixed at
+        # injected-script build time and are refused immediately, even when zero
+        # contexts exist.
+        raise Error(
+            f'selectors.register() is not supported by invisible-playwright '
+            f'(cannot register selector engine "{name}"): custom selector engines '
+            f'are fixed when the injected script is built'
         )
-        selector_engine: "channels.SelectorEngine" = {"name": name, "source": source}
-        # Python: `{ ...options }` copies only the options that are set.
-        if content_script is not None:
-            selector_engine["contentScript"] = content_script
-        # Python: iterates a copy. A context can open or close while this awaits;
-        # a JS Set can change while it is iterated, a Python set can not.
-        for context in list(self._contexts_for_selectors):
-            await context._channel.registerSelectorEngine(
-                selectorEngine=selector_engine, timeout=NO_TIMEOUT
-            )
-        self._selector_engines.append(selector_engine)
 
     def set_test_id_attribute(self, attribute_name: str) -> None:
         self._test_id_attribute_name = attribute_name

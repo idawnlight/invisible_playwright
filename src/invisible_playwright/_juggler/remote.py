@@ -66,14 +66,15 @@ import secrets
 import sys
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Union
 from urllib.parse import parse_qs, urlsplit
 
 from . import memprobe, wire
-from .dispatcher import Deferred, ProtocolException, _iter_channel_guids
-from .server import (BrowserDispatcher, BrowserTypeDispatcher, JugglerServer,
+from .dispatcher import Deferred, ProtocolException, _ALLOW_DEFERRED, _iter_channel_guids
+from .server import (BrowserContextDispatcher, BrowserDispatcher, BrowserTypeDispatcher, JugglerServer,
                      LocalUtilsDispatcher, RefusingDispatcher, context_defaults_for)
-from .transport import _error_payload
+from .transport import CONTROL_PLANE_METHODS, _error_payload
 
 #: The client whose call a worker thread is answering.
 CURRENT_CLIENT: "contextvars.ContextVar[Optional[RemoteClient]]" = (
@@ -241,12 +242,15 @@ class RemoteEndpoint:
     """
 
     WORKERS = 8
+    CONTROL_WORKERS = 2
 
     def __init__(self, server: _SharedServer, browser_type: BrowserTypeDispatcher,
                  browser: Any, *, host: str = DEFAULT_HOST, port: int = 0,
                  path: Optional[str] = None,
                  context_defaults: Optional[Dict] = None,
-                 context_options_override: bool = False) -> None:
+                 context_options_override: bool = False,
+                 on_before_context: Optional[Callable[[], None]] = None,
+                 pinned_context_options: Optional[Any] = None) -> None:
         self.server = server
         self.browser_type = browser_type
         self.browser = browser
@@ -255,6 +259,8 @@ class RemoteEndpoint:
         self.token = path or secrets.token_urlsafe(18)
         self.context_defaults = dict(context_defaults or {})
         self.context_options_override = context_options_override
+        self._on_before_context = on_before_context
+        self._pinned_context_options: frozenset[str] = frozenset(pinned_context_options or ())
         self.clients: List[RemoteClient] = []
         #: The last few: each one holds its traceback, and a client that keeps
         #: asking for what is not JSON must not grow it for the life of the browser.
@@ -262,7 +268,9 @@ class RemoteEndpoint:
         self.port: Optional[int] = None
         self._pages = itertools.count(0)
         self._jobs: "queue.Queue" = queue.Queue()
+        self._control_jobs: "queue.Queue" = queue.Queue()
         self._workers: List[threading.Thread] = []
+        self._control_workers: List[threading.Thread] = []
         self._thread: Optional[threading.Thread] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._stop: Optional[asyncio.Event] = None
@@ -300,10 +308,15 @@ class RemoteEndpoint:
 
     def start(self) -> None:
         for i in range(self.WORKERS):
-            t = threading.Thread(target=self._work, daemon=True,
+            t = threading.Thread(target=self._work, args=(self._jobs,), daemon=True,
                                  name="invpw-remote-%d" % i)
             t.start()
             self._workers.append(t)
+        for i in range(self.CONTROL_WORKERS):
+            t = threading.Thread(target=self._work, args=(self._control_jobs,), daemon=True,
+                                 name="invpw-remote-ctrl-%d" % i)
+            t.start()
+            self._control_workers.append(t)
         self._thread = threading.Thread(target=self._serve, daemon=True,
                                         name="invpw-remote-ws")
         self._thread.start()
@@ -420,7 +433,7 @@ class RemoteEndpoint:
                 except ValueError as bad:
                     await ws.close(1003, ("not a protocol message: %s" % bad)[:120])
                     break
-                self._jobs.put((client, message))
+                self._enqueue(client, message)
         except Exception:
             pass
         finally:
@@ -431,10 +444,17 @@ class RemoteEndpoint:
             pump.cancel()
             self._jobs.put((client, None))  # the leaving, in the pool
 
+    def _enqueue(self, client: RemoteClient, message: Dict) -> None:
+        if message.get("method") in CONTROL_PLANE_METHODS:
+            self._control_jobs.put((client, message))
+        else:
+            self._jobs.put((client, message))
+
     # ── the worker side ─────────────────────────────────────────────────────
-    def _work(self) -> None:
+    def _work(self, source: Optional[queue.Queue] = None) -> None:
+        q = self._jobs if source is None else source
         while True:
-            item = self._jobs.get()
+            item = q.get()
             if item is None:
                 return
             client, message = item
@@ -460,7 +480,11 @@ class RemoteEndpoint:
                    and message.get("method") == "initialize")
         allow = ("Playwright",) if is_init else ()
         try:
-            result = self._dispatch(client, message)
+            token = _ALLOW_DEFERRED.set(True)
+            try:
+                result = self._dispatch(client, message)
+            finally:
+                _ALLOW_DEFERRED.reset(token)
         except Exception as failure:  # noqa: BLE001
             self._reply_error(client, msg_id, failure)
         else:
@@ -502,6 +526,33 @@ class RemoteEndpoint:
                 % (guid, method))
         return self.server.handle(self._prepared(message))
 
+    def update_context_defaults(
+        self,
+        *,
+        timezone_id: Optional[str] = None,
+        locale: Optional[str] = None,
+        geolocation: Optional[Dict[str, float]] = None,
+        has_geolocation: bool = False,
+    ) -> None:
+        """Thread-safely update session defaults for future contexts on this endpoint."""
+        lock = getattr(self, "_lock", None)
+        pinned = getattr(self, "_pinned_context_options", frozenset())
+        def _apply() -> None:
+            if timezone_id is not None and "timezoneId" not in pinned:
+                self.context_defaults["timezoneId"] = timezone_id
+            if locale is not None and "locale" not in pinned:
+                self.context_defaults["locale"] = locale
+            if has_geolocation and "geolocation" not in pinned:
+                if geolocation is not None:
+                    self.context_defaults["geolocation"] = dict(geolocation)
+                else:
+                    self.context_defaults.pop("geolocation", None)
+        if lock is not None:
+            with lock:
+                _apply()
+        else:
+            _apply()
+
     def _prepared(self, message: Dict) -> Dict:
         """What a standard client does not say and this server needs: the
         page's number, and the session's defaults for a context."""
@@ -509,14 +560,50 @@ class RemoteEndpoint:
         if method not in ("newPage", "newContext"):
             return message
         params = dict(message.get("params") or {})
+        params.pop("_invpw_explicit_overrides", None)
         if method == "newPage" and "pageNumber" not in params:
             params["pageNumber"] = next(self._pages)
-        if message.get("guid") == self.browser.guid:
-            for key, value in context_defaults_for(self.context_defaults, params.get("noDefaultViewport")).items():
+        guid = message.get("guid")
+        if guid == self.browser.guid:
+            on_before = getattr(self, "_on_before_context", None)
+            if on_before is not None:
+                on_before()
+            pinned = getattr(self, "_pinned_context_options", frozenset())
+            explicit_tz = (
+                ((not self.context_options_override) and bool(params.get("timezoneId")))
+                or ("timezoneId" in pinned)
+            )
+            explicit_locale = (
+                ((not self.context_options_override) and bool(params.get("locale")))
+                or ("locale" in pinned)
+            )
+            explicit_geo = (
+                ((not self.context_options_override) and ("geolocation" in params))
+                or ("geolocation" in pinned)
+            )
+            lock = getattr(self, "_lock", None)
+            if lock is not None:
+                with lock:
+                    snapshot_defaults = dict(self.context_defaults)
+            else:
+                snapshot_defaults = dict(self.context_defaults)
+            for key, value in context_defaults_for(snapshot_defaults, params.get("noDefaultViewport")).items():
                 if key == "noDefaultViewport" and "viewport" in params and not self.context_options_override:
                     continue
                 if self.context_options_override or key not in params:
                     params[key] = value
+            params["_invpw_explicit_overrides"] = {
+                "timezone": explicit_tz,
+                "locale": explicit_locale,
+                "geolocation": explicit_geo,
+            }
+        elif method == "newPage":
+            with self.server._lock:
+                target_obj = self.server._objects.get(guid)
+            if isinstance(target_obj, BrowserContextDispatcher):
+                on_before = getattr(self, "_on_before_context", None)
+                if on_before is not None:
+                    on_before()
         return dict(message, params=params)
 
     def _initialize(self, client: RemoteClient) -> Dict:
@@ -633,7 +720,9 @@ class RemoteEndpoint:
             self._thread.join(timeout=10)
         for _ in self._workers:
             self._jobs.put(None)
-        for t in self._workers:
+        for _ in self._control_workers:
+            self._control_jobs.put(None)
+        for t in list(self._workers) + list(self._control_workers):
             if t is not threading.current_thread():
                 t.join(timeout=5)
 
@@ -770,7 +859,8 @@ def _launch_params(session: Any, *, virtual_display: bool, headless: bool,
     wrapper would have launched: geo (egress, timezone, locale), the
     hidden display, the prefs, the proxy, the session token and the env."""
     from invisible_core import configure_proxy, prepare_session_geo
-    from invisible_core import make_virtual_display
+    from invisible_core import make_virtual_display, record_session_seed
+    from invisible_playwright import _session
     from invisible_playwright._engine import resolve_executable
     from invisible_core.process import SessionToken
 
@@ -781,6 +871,19 @@ def _launch_params(session: Any, *, virtual_display: bool, headless: bool,
     session._timezone = geo.timezone
     session._locale = geo.locale
     session._webrtc_egress_ip = geo.egress_ip
+    if (
+        session._proxy
+        and session._webrtc_egress_ip
+        and getattr(session, "_egress_drift", None)
+        in (
+            _session.EGRESS_DRIFT_CITY,
+            _session.EGRESS_DRIFT_TIMEZONE,
+            _session.EGRESS_DRIFT_FOLLOW,
+        )
+    ):
+        session._egress_baseline_geo = _session.lookup_egress_geo(
+            session._webrtc_egress_ip
+        )
     session._geolocation = geo.geolocation_override()
     session._udp_exit = geo.udp_exit
     if is_chromium:
@@ -821,6 +924,10 @@ def _launch_params(session: Any, *, virtual_display: bool, headless: bool,
                         wm.start()
                         session._openbox = wm
     prefs = session._build_prefs()
+    if getattr(session, "_profile_dir", None) is not None:
+        session._profile_dir.mkdir(parents=True, exist_ok=True)
+        record_session_seed(session._profile_dir, session.seed)
+        session._prepare_persona_file(prefs)
     playwright_proxy = (
         dict(session._proxy)
         if (is_chromium and session._proxy)
@@ -835,6 +942,8 @@ def _launch_params(session: Any, *, virtual_display: bool, headless: bool,
         "args": list(session._extra_args),
         "env": [{"name": k, "value": str(v)} for k, v in env.items()],
     }
+    if getattr(session, "_profile_dir", None) is not None:
+        params["userDataDir"] = str(session._profile_dir)
     if playwright_proxy:
         params["proxy"] = playwright_proxy
     if timeout_ms is not None:
@@ -866,6 +975,8 @@ def launch_server(host: str = DEFAULT_HOST, port: int = 0, *,
                   udp_stun_servers: Optional[List[str]] = None,
                   backend: Optional[str] = None,
                   egress_drift: Optional[str] = None,
+                  viewport: Optional[Dict[str, int]] = None,
+                  profile_dir: Optional[Union[str, Path]] = None,
                   ) -> RemoteServer:
     """Launch ONE browser and serve it on a WebSocket; return when it listens
     and the browser is ready.
@@ -914,9 +1025,10 @@ def launch_server(host: str = DEFAULT_HOST, port: int = 0, *,
         seed, pin=pin, headless=headless, proxy=proxy, extra_args=extra_args,
         humanize=humanize, locale=locale, timezone=timezone,
         extra_prefs=extra_prefs, binary_path=binary_path,
+        profile_dir=profile_dir,
         show_cursor=show_cursor, udp_stun_servers=udp_stun_servers,
         preload_newtab=preload_newtab, backend=backend,
-        egress_drift=egress_drift)
+        egress_drift=egress_drift, viewport=viewport)
     notes: List[str] = []
     server = _SharedServer()
     endpoint: Optional[RemoteEndpoint] = None
@@ -942,7 +1054,13 @@ def launch_server(host: str = DEFAULT_HOST, port: int = 0, *,
         endpoint = RemoteEndpoint(
             server, browser_type, browser, host=host, port=port, path=path,
             context_defaults=defaults,
-            context_options_override=context_options_override)
+            context_options_override=context_options_override,
+            on_before_context=session._assert_uscita_invariata,
+            pinned_context_options=tuple((context_options or {}).keys()))
+        session._browser_dispatcher = browser
+        session._remote_endpoint = endpoint
+        if hasattr(browser, "set_on_persona_change"):
+            browser.set_on_persona_change(session._on_live_persona_change)
         endpoint.start()
     except BaseException:
         if endpoint is not None:

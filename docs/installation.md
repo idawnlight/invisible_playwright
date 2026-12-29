@@ -1,21 +1,21 @@
 ---
 title: "Installation"
-description: "Install the paired Python packages from GitHub tags and run either Firefox 162.0.1 or Chromium 159 with automatic SHA256-verified binary caching."
+description: "Install the paired Python packages from GitHub tags and run either Firefox 162.0.2 or Chromium 159 with automatic SHA256-verified binary caching."
 parent: "Documentation"
 nav_order: 1
 ---
 
 # Installation
 
-This guide installs `invisible_playwright 0.65.2` and `invisible_core 162.89.1`
-(tags `v0.65.2` and `v162.89.1`), supporting both native stealth engines out of
+This guide installs `invisible_playwright 0.66.0` and `invisible_core 162.90.0`
+(tags `v0.66.0` and `v162.90.0`), supporting both native stealth engines out of
 the box:
 
-- **Firefox 162.0.1** (`backend="firefox"`, default) from
-  [`firefox-162.0.1-r2`](https://github.com/idawnlight/firefox_antidetect_patch/releases/tag/firefox-162.0.1-r2)
-  (~281 MB compressed)
+- **Firefox 162.0.2** (`backend="firefox"`, default) from
+  [`firefox-162.0.2-r1`](https://github.com/idawnlight/firefox_antidetect_patch/releases/tag/firefox-162.0.2-r1)
+  (~295 MB compressed)
 - **Chromium 159.0.8154.112** (`backend="chromium"`) from
-  [`chromium-159.0.8154.112-r1`](https://github.com/idawnlight/chromium_antidetect_patch/releases/tag/chromium-159.0.8154.112-r1)
+  [`chromium-159.0.8154.112-r2`](https://github.com/idawnlight/chromium_antidetect_patch/releases/tag/chromium-159.0.8154.112-r2)
   (~185 MB compressed)
 
 Supported platforms: **Linux x86_64**. Use Python **3.11 or newer** and Git.
@@ -53,11 +53,11 @@ python3 -m venv .venv
 . .venv/bin/activate
 python -m pip install --upgrade pip
 python -m pip install \
-  "invisible-core @ git+https://github.com/idawnlight/invisible_core.git@v162.89.1" \
-  "invisible-playwright @ git+https://github.com/idawnlight/invisible_playwright.git@v0.65.2"
+  "invisible-core @ git+https://github.com/idawnlight/invisible_core.git@v162.90.0" \
+  "invisible-playwright @ git+https://github.com/idawnlight/invisible_playwright.git@v0.66.0"
 ```
 
-The wrapper requires `invisible-core==162.89.1`; supplying both references
+The wrapper requires `invisible-core==162.90.0`; supplying both references
 selects the exact paired core directly. Add `[remote]` to `invisible-playwright`
 (or `pip install "websockets>=13"`) if you plan to serve a browser over
 WebSocket with `launch_server()`. The Playwright Python client is bundled
@@ -93,11 +93,14 @@ To prefetch either engine ahead of first launch (for example during Docker
 image build):
 
 ```bash
-# Prefetch Firefox 162.0.1 (default backend)
+# Prefetch Firefox 162.0.2 (default backend)
 python -m invisible_playwright fetch
 
 # Prefetch Chromium 159.0.8154.112
-INVPW_BACKEND=chromium python -m invisible_playwright fetch
+python -m invisible_playwright fetch --backend chromium
+
+# Or prefetch both
+python -m invisible_playwright fetch --backend all
 ```
 
 In both cases the last line printed on stdout is the verified browser
@@ -112,7 +115,7 @@ python -m pip check
 ```
 
 `version` prints the wrapper and core versions, both sealed engine releases
-(`firefox-162.0.1-r2` and `chromium-159.0.8154.112-r1`), and both cache roots:
+(`firefox-162.0.2-r1` and `chromium-159.0.8154.112-r2`), their seal digests, and both cache roots:
 
 - Firefox cache root: `INVISIBLE_PLAYWRIGHT_CACHE_DIR` (defaults to
   `~/.cache/invisible-playwright`)
@@ -124,14 +127,16 @@ To relocate both caches onto another volume:
 ```bash
 export INVISIBLE_PLAYWRIGHT_CACHE_DIR=/mnt/browser-cache/firefox
 export INVISIBLE_CHROMIUM_CACHE_DIR=/mnt/browser-cache/chromium
-python -m invisible_playwright fetch
-INVPW_BACKEND=chromium python -m invisible_playwright fetch
+python -m invisible_playwright fetch --backend all
 ```
 
 ## 5. Preloaded binaries and offline installation
 
 For air-gapped or pre-provisioned hosts, unpack the release archive on the
-target machine and pass the executable via `binary_path`:
+target machine and pass the executable via `binary_path` (both Firefox and
+Chromium enforce pre-launch seal + provenance verification; for custom local
+builds, also point `INVISIBLE_SEAL_FILE` / `INVISIBLE_CHROMIUM_SEAL_FILE` at
+the build's generated seal):
 
 ```python
 from invisible_playwright import InvisiblePlaywright
@@ -151,12 +156,12 @@ the browser release archives, and install without network access:
 
 ```bash
 python -m pip wheel --wheel-dir wheelhouse \
-  "invisible-core @ git+https://github.com/idawnlight/invisible_core.git@v162.89.1" \
-  "invisible-playwright @ git+https://github.com/idawnlight/invisible_playwright.git@v0.65.2"
+  "invisible-core @ git+https://github.com/idawnlight/invisible_core.git@v162.90.0" \
+  "invisible-playwright @ git+https://github.com/idawnlight/invisible_playwright.git@v0.66.0"
 
 # On the offline target machine:
 python -m pip install --no-index --find-links wheelhouse \
-  invisible-core==162.89.1 invisible-playwright==0.65.2
+  invisible-core==162.90.0 invisible-playwright==0.66.0
 ```
 
 ## Update

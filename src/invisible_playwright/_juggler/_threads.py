@@ -42,6 +42,7 @@ class ThreadStarter:
         with ThreadStarter._open_lock:
             ThreadStarter._open.add(self)
         self._queue: "queue.SimpleQueue" = queue.SimpleQueue()
+        self._state_lock = threading.Lock()
         self._on_error = on_error
         self._stopped = False
         self._thread = threading.Thread(target=self._run, daemon=True, name="invpw-thread-starter")
@@ -58,23 +59,30 @@ class ThreadStarter:
         with ThreadStarter._open_lock:
             ThreadStarter._open.discard(self)
 
-    def start(self, **thread_arguments: Any) -> None:
+    def start(self, **thread_arguments: Any) -> bool:
         """Called from any thread, the reader's and the loop's included: builds a daemon thread and queues it. Never waits."""
-        if self._stopped:
-            return
-        self._queue.put((threading.Thread(daemon=True, **thread_arguments), None))
+        with self._state_lock:
+            if self._stopped:
+                return False
+            self._queue.put((threading.Thread(daemon=True, **thread_arguments), None))
+            return True
 
-    def start_built(self, thread: threading.Thread, on_failure: Optional[Callable[[str], None]] = None) -> None:
+    def start_built(self, thread: threading.Thread, on_failure: Optional[Callable[[str], None]] = None) -> bool:
         """Queue a thread the caller built (its name, its daemon flag, its target). Never waits.
 
         `on_failure(why)` runs on the starter if this thread cannot be started, besides the starter's own report."""
-        if self._stopped:
-            return
-        self._queue.put((thread, on_failure))
+        with self._state_lock:
+            if self._stopped:
+                return False
+            self._queue.put((thread, on_failure))
+            return True
 
     def stop(self) -> None:
-        self._stopped = True
-        self._queue.put(None)
+        with self._state_lock:
+            if self._stopped:
+                return
+            self._stopped = True
+            self._queue.put(None)
 
     def _report(self, why: str) -> None:
         try:

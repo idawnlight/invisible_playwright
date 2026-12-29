@@ -101,20 +101,45 @@ Please use the Async API instead."""
         if self._exit_was_called:
             return
         self._exit_was_called = True
-        if self._client:
-            # Close the pipe, unless the driver exited on its own or did not start.
-            # The dispatcher fiber runs the loop until the transport ends, then
-            # exits and returns here. It may be suspended in the callback that
-            # resumed this code, with the loop still running: switch to it also
-            # when the transport has ended; a switch to a dead fiber returns.
-            if not self._client._close_promise.done():
-                self._client._transport.request_stop()
-            self._dispatcher_fiber.switch()
-        if self._watcher:
-            self._watcher.close()
-        if self._own_loop:
-            tasks = asyncio.all_tasks(self._loop)
-            for t in [t for t in tasks if not (t.done() or t.cancelled())]:
-                t.cancel()
-            self._loop.run_until_complete(self._loop.shutdown_asyncgens())
-            self._loop.close()
+        # MODIFIED by invisible_playwright: drive the dispatcher fiber until
+        # dead, clear thread-local running loop state before tearing down our
+        # own loop, and drain cancelled tasks before closing the loop (#776).
+        try:
+            if self._client:
+                # Close the pipe, unless the driver exited on its own or did not start.
+                # The dispatcher fiber runs the loop until the transport ends, then
+                # exits and returns here. It may be suspended in the callback that
+                # resumed this code, with the loop still running: switch to it also
+                # when the transport has ended; a switch to a dead fiber returns.
+                if not self._client._close_promise.done():
+                    self._client._transport.request_stop()
+                while not self._dispatcher_fiber.dead:
+                    self._dispatcher_fiber.switch()
+            if self._watcher:
+                self._watcher.close()
+        finally:
+            if self._own_loop:
+                try:
+                    if asyncio._get_running_loop() is self._loop:
+                        asyncio._set_running_loop(None)
+                    if not self._loop.is_closed() and not self._loop.is_running():
+                        tasks = asyncio.all_tasks(self._loop)
+                        pending = []
+                        for t in tasks:
+                            if t.done():
+                                if not t.cancelled():
+                                    t.exception()
+                            else:
+                                t.cancel()
+                                pending.append(t)
+                        if pending:
+                            self._loop.run_until_complete(
+                                asyncio.gather(*pending, return_exceptions=True)
+                            )
+                        self._loop.run_until_complete(
+                            self._loop.shutdown_asyncgens()
+                        )
+                        self._loop.close()
+                finally:
+                    if asyncio._get_running_loop() is self._loop:
+                        asyncio._set_running_loop(None)

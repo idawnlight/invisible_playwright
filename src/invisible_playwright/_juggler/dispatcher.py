@@ -31,6 +31,7 @@ be, and the failure surfaces later, in a property access far from the cause.
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 import contextvars
 import itertools
 import os
@@ -143,6 +144,7 @@ class Deferred:
         self._context = contextvars.copy_context()
         #: Set when the work has ended and its answer has been handed over (or when it could never begin).
         self.finished = threading.Event()
+        self._thread: Optional[threading.Thread] = None
 
     def begin(self, done: Callable[[Any, Optional[BaseException]], None]) -> None:
         """Run the work on its own thread and hand `done(result, failure)` its end. Called by the worker that took the command: it
@@ -150,9 +152,16 @@ class Deferred:
         server = self._server
 
         def run() -> None:
+            def invoke() -> Any:
+                token = _ALLOW_DEFERRED.set(False)
+                try:
+                    return self._work()
+                finally:
+                    _ALLOW_DEFERRED.reset(token)
+
             try:
                 try:
-                    result = self._context.run(self._work)
+                    result = self._context.run(invoke)
                 except Exception as failure:  # noqa: BLE001 - the client is told, as for a command answered at once
                     done(None, failure)
                 else:
@@ -169,8 +178,10 @@ class Deferred:
         if not server._deferred_begun(self):
             self.finished.set()        # the session is ending: there is nobody to answer
             return
-        server.thread_starter.start_built(
-            threading.Thread(target=run, name="invpw-answer-later", daemon=True), could_not_begin)
+        thread = threading.Thread(target=run, name="invpw-answer-later", daemon=True)
+        self._thread = thread
+        if not server.thread_starter.start_built(thread, could_not_begin):
+            server._deferred_ended(self)
 
 
 class CallLog:
@@ -191,6 +202,11 @@ class CallLog:
 #: The call this thread is answering. Set by `Server.handle` around the
 #: dispatch; each worker thread answers one call at a time.
 _CURRENT_CALL: "contextvars.ContextVar[CallLog]" = contextvars.ContextVar("call")
+
+#: Whether the caller of `Server.handle` (a transport worker) knows how to drive
+#: a `Deferred` return value. False for direct synchronous `handle()`/`call()`
+#: invocations outside a transport worker.
+_ALLOW_DEFERRED: "contextvars.ContextVar[bool]" = contextvars.ContextVar("allow_deferred", default=False)
 
 
 def current_call() -> CallLog:
@@ -273,17 +289,20 @@ class Dispatcher:
         self.server.send_up({"guid": self.guid, "method": method,
                              "params": params or {}})
 
-    def emit_and_dispose(self, method: str, reason: Optional[str] = None) -> None:
+    def emit_and_dispose(self, method: str, reason: Optional[str] = None, *,
+                         close_reason: Optional[str] = None) -> None:
         """Atomically emit a final event on this object and dispose its subtree."""
         if isinstance(self.server, Server):
-            self.server.dispose_object(self, reason, emit_before=method)
+            self.server.dispose_object(self, reason, emit_before=method,
+                                       close_reason=close_reason)
             return
         if self.disposed:
             return
         self.emit(method)
-        self.dispose(reason)
+        self.dispose(reason, close_reason=close_reason)
 
-    def dispose(self, reason: Optional[str] = None) -> None:
+    def dispose(self, reason: Optional[str] = None, *,
+                close_reason: Optional[str] = None) -> None:
         """Tell the client this object is gone, and forget its whole subtree.
 
         ⛔ ONE MESSAGE, MANY OBJECTS, AND THAT ASYMMETRY IS THE PROTOCOL. The
@@ -302,7 +321,7 @@ class Dispatcher:
         now asserts on both registries rather than the noisy one.
         """
         if isinstance(self.server, Server):
-            self.server.dispose_object(self, reason)
+            self.server.dispose_object(self, reason, close_reason=close_reason)
             return
         if self.disposed:
             return
@@ -326,7 +345,7 @@ class Dispatcher:
     # ── routing ─────────────────────────────────────────────────────────────
     def call(self, method: str, params: Dict) -> Any:
         name = self.METHODS.get(method)
-        if name is not None and self.answers_later(method, params):
+        if name is not None and _ALLOW_DEFERRED.get() and self.answers_later(method, params):
             return self.server.later(lambda: getattr(self, name)(params))
         if name is None:
             # ⛔ NAME THE FEATURE, not just the missing method. "Page has no
@@ -367,7 +386,7 @@ class Server:
         #: reads as "never created" again. That is the right way round - the
         #: window that matters is the one between a dispose and the calls
         #: already in flight behind it.
-        self._disposed: Dict[str, None] = {}
+        self._disposed: "OrderedDict[str, Optional[str]]" = OrderedDict()
         self._counters: Dict[str, itertools.count] = {}
         #: bucket -> the guids of its live objects, oldest first (a dict keeps the order).
         self._buckets: Dict[str, Dict[str, None]] = {}
@@ -386,6 +405,7 @@ class Server:
         self._starter: Optional[ThreadStarter] = None
         self._starter_lock = threading.Lock()
         self._is_shut_down = False
+        self._shutdown_event = threading.Event()
         #: The answers that are being worked out on a thread of their own (`later`), until each ends.
         self._deferred: set = set()
         #: Why a thread the starter was handed could not be started (the last few).
@@ -437,6 +457,9 @@ class Server:
             pending = list(self._deferred)
         for deferred in pending:
             deferred.finished.wait(max(0.0, deadline - time.monotonic()))
+            thread = deferred._thread
+            if thread is not None and thread is not threading.current_thread() and thread.is_alive():
+                thread.join(max(0.0, deadline - time.monotonic()))
 
     def attach(self, transport: Any) -> None:
         self._transport = transport
@@ -464,11 +487,12 @@ class Server:
     #: in-flight calls, small enough to be free.
     DISPOSED_MEMORY = 4096
 
-    def _record_disposed_locked(self, guid: str) -> None:
+    def _record_disposed_locked(self, guid: str,
+                                close_reason: Optional[str] = None) -> None:
         self._disposed.pop(guid, None)
-        self._disposed[guid] = None
+        self._disposed[guid] = close_reason
         while len(self._disposed) > self.DISPOSED_MEMORY:
-            self._disposed.pop(next(iter(self._disposed)))
+            self._disposed.popitem(last=False)
 
     def _after_context_disposed(self) -> None:
         """Hook run outside `_lock` after any BrowserContext leaves the registry."""
@@ -548,14 +572,15 @@ class Server:
                 depth += 1
         return members
 
-    def _remove_members_locked(self, members: List[Tuple[int, Dispatcher]]) -> None:
+    def _remove_members_locked(self, members: List[Tuple[int, Dispatcher]],
+                               close_reason: Optional[str] = None) -> None:
         for _depth, member in members:
             member.disposed = True
             self._objects.pop(member.guid, None)
             bucket = self._buckets.get(getattr(member, "_gc_bucket", None))
             if bucket is not None:
                 bucket.pop(member.guid, None)
-            self._record_disposed_locked(member.guid)
+            self._record_disposed_locked(member.guid, close_reason)
 
     def _release_members(self, members: List[Tuple[int, Dispatcher]]) -> None:
         context_disposed = False
@@ -573,7 +598,8 @@ class Server:
                 pass
 
     def dispose_object(self, obj: Dispatcher, reason: Optional[str] = None, *,
-                       emit_before: Optional[Any] = None) -> None:
+                       emit_before: Optional[Any] = None,
+                       close_reason: Optional[str] = None) -> None:
         """Atomically emit an optional final event and `__dispose__`, remove the
         entire cycle-safe subtree from the registry, and invoke `released()`
         outside `_lock` in descending depth order (children before parent)."""
@@ -589,16 +615,17 @@ class Server:
             params = {"reason": reason} if reason else {}
             self.send_up({"guid": obj.guid, "method": "__dispose__",
                           "params": params})
-            self._remove_members_locked(members)
+            self._remove_members_locked(members, close_reason=close_reason)
         self._release_members(members)
 
-    def unregister(self, obj: Dispatcher) -> None:
+    def unregister(self, obj: Dispatcher,
+                   close_reason: Optional[str] = None) -> None:
         with self._lock:
             self._objects.pop(obj.guid, None)
             members = self._buckets.get(getattr(obj, "_gc_bucket", None))
             if members is not None:
                 members.pop(obj.guid, None)
-            self._record_disposed_locked(obj.guid)
+            self._record_disposed_locked(obj.guid, close_reason)
 
     def descendants_of(self, obj: Dispatcher) -> list:
         """Everything registered whose parent chain reaches `obj`.
@@ -720,8 +747,9 @@ class Server:
             if result is not None:
                 for guid in _iter_channel_guids(result):
                     if guid not in self._objects and guid not in allowed:
+                        reason = self._disposed.get(guid)
                         emit_error(TargetClosedError(
-                            "Target page, context or browser has been closed"))
+                            reason or "Target page, context or browser has been closed"))
                         return
             emit_ok(result)
 
@@ -779,6 +807,9 @@ class Server:
                 # here is a process nobody will ever kill.
                 pass
         self._on_shutdown.clear()
+        self._shutdown_event.set()
+        with self._starter_lock:
+            self._is_shut_down = True
         for step in self._after_shutdown:
             try:
                 step()
@@ -789,7 +820,6 @@ class Server:
         # of its own (a measurement) is the only thing left to wait for.
         self._wait_for_deferred()
         with self._starter_lock:
-            self._is_shut_down = True
             starter = self._starter
         if starter is not None:
             starter.stop()
@@ -806,9 +836,13 @@ class Server:
         with self._lock:
             obj = self._objects.get(guid)
             gone = guid in self._disposed if obj is None else False
+            close_reason = self._disposed.get(guid) if gone else None
         if obj is None:
             if method == "__waitInfo__":
                 return {}
+            if gone:
+                raise TargetClosedError(
+                    close_reason or "Target page, context or browser has been closed")
             # ⛔ THE PERIMETER IS CHECKED FIRST, and this is the case the
             # refusal layer exists for. An out-of-perimeter call lands on a
             # guid that was never created, so without this the answer is `no
@@ -817,9 +851,6 @@ class Server:
             outside = perimeter.refusal(method)
             if outside:
                 raise ProtocolException(outside)
-            if gone:
-                raise TargetClosedError(
-                    "Target page, context or browser has been closed")
             raise ProtocolException(
                 "no object %r to answer %r: it was never created"
                 % (guid, method))

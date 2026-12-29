@@ -213,10 +213,13 @@ def test_a_download_and_its_stream_are_let_go_with_their_context(browser):
     try:
         assert browser._artifacts == {}
         assert stream._file.closed, "the descendant's file stayed open"
+        assert not os.path.exists(path), "context.close() must delete downloaded temp file"
     finally:
         stream._file.close()
-        os.remove(path)
-        os.rmdir(directory)
+        if os.path.exists(path):
+            os.remove(path)
+        if os.path.exists(directory):
+            os.rmdir(directory)
 
 
 def test_the_errors_of_the_wire_are_the_last_few_not_all_of_them():

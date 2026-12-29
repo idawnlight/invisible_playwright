@@ -6,7 +6,7 @@ import shutil
 import tempfile
 from typing import Any, Dict, Optional
 
-from invisible_core import parse_proxy
+from invisible_core import parse_proxy, validate_profile_dir
 from invisible_core.juggler import SessionFiles
 from invisible_core.juggler.keyboard import KEYBOARD_LAYOUT_PREF, profiles_pref
 from invisible_core.process import alive, psutil
@@ -21,6 +21,22 @@ _SHORT_TMP_PREFIX = "ipw_t_"
 # Chromium's ProcessSingletonPosix creates `<TMPDIR>/org.chromium.Chromium.XXXXXX/SingletonSocket`
 # (+45 bytes) and calls LOG(FATAL) if `sun_path` exceeds 107 bytes.
 _POSIX_TMP_MAX_BYTES = 52
+
+
+def _validate_chromium_launch_args(raw_args: Any) -> list[str]:
+    extra_args = [str(a) for a in (raw_args or ())]
+    for arg in extra_args:
+        low = arg.lower()
+        if low == "--user-data-dir" or low.startswith("--user-data-dir="):
+            raise ProtocolException(
+                "Pass user_data_dir parameter to 'browser_type.launch_persistent_context' "
+                "instead of specifying '--user-data-dir' argument"
+            )
+        if not arg.startswith("-"):
+            raise ProtocolException(
+                "Pass url as parameter, can not specify page in args"
+            )
+    return extra_args
 
 
 def _pid_alive(pid: int) -> bool:
@@ -74,6 +90,7 @@ class ChromiumBrowserTypeDispatcher(Dispatcher):
         )
 
     def op_launch_persistent(self, params: Dict[str, Any]) -> Any:
+        _validate_chromium_launch_args(params.get("args"))
         directory = params.get("userDataDir")
         if not directory:
             raise ProtocolException(
@@ -81,22 +98,33 @@ class ChromiumBrowserTypeDispatcher(Dispatcher):
                 "it is just launch(), and the profile it is supposed to keep "
                 "would be a temporary directory"
             )
+        try:
+            validate_profile_dir(directory)
+        except ValueError as exc:
+            raise ProtocolException(
+                "launch_persistent_context() invalid userDataDir: %s" % exc
+            ) from exc
         browser_channel = self.op_launch(
             dict(params, userDataDir=directory, _persistent=True)
         )
         browser = self.server.object(browser_channel["browser"]["guid"])
         try:
             context = browser.op_default_context(params)["context"]
+            ctx_obj = self.server.object(context["guid"])
+            ctx_obj.op_new_page({"pageNumber": 0})
         except BaseException:
             browser.op_close({})
             raise
         return {"browser": browser_channel["browser"], "context": context}
 
     def op_launch(self, params: Dict[str, Any]) -> Any:
+        extra_args = _validate_chromium_launch_args(params.get("args"))
         from .._juggler.server import (
             BrowserDispatcher,
+            _extract_declared_persona_geometry,
             _launch_environment,
             session_draws_pointer,
+            session_persona_config,
             take_session_motion,
         )
         from .engine import resolve_chromium_executable
@@ -132,22 +160,32 @@ class ChromiumBrowserTypeDispatcher(Dispatcher):
 
         launch_prefs = dict(params.get("firefoxUserPrefs") or {})
         pointer_draws = session_draws_pointer(launch_prefs)
+        persona_file, persona_snapshot = session_persona_config(launch_prefs)
         prefs, session_seed, motion_budget_s = take_session_motion(launch_prefs)
+        declared_screen, declared_usable_viewport, declared_max_touch_points = (
+            _extract_declared_persona_geometry(prefs)
+        )
         keyboard_layout = prefs.pop(KEYBOARD_LAYOUT_PREF, None) or profiles_pref(
             prefs.get("intl.accept_languages") or ""
         )
         ready = _caller_timeout(params, default_ms=60000)
 
         proxy = None
-        if params.get("proxy"):
+        raw_proxy = params.get("proxy")
+        if (
+            isinstance(raw_proxy, dict)
+            and str(raw_proxy.get("server") or "").strip().lower()
+            in ("per-context", "http://per-context")
+        ):
+            raw_proxy = None
+        if raw_proxy:
             try:
-                proxy = parse_proxy(params["proxy"]).as_engine_command()
+                proxy = parse_proxy(raw_proxy).as_engine_command()
             except ValueError as exc:
                 raise ProtocolException(
                     "launch(proxy=...) cannot be applied: %s" % exc
                 ) from exc
 
-        extra_args = list(params.get("args") or [])
         chromium_sandbox = params.get("chromiumSandbox")
         if chromium_sandbox is False:
             no_sandbox = True
@@ -164,7 +202,16 @@ class ChromiumBrowserTypeDispatcher(Dispatcher):
             persistent=bool(params.get("_persistent")),
             no_sandbox=no_sandbox,
         )
-        self.server.on_shutdown(lambda: removal.close(conn))
+        browser_holder: list[Any] = []
+
+        def _shutdown_browser() -> None:
+            if browser_holder:
+                browser_holder[0]._signal_persona_stop()
+            removal.close(conn)
+            if browser_holder:
+                browser_holder[0]._join_persona_watcher()
+
+        self.server.on_shutdown(_shutdown_browser)
         try:
             browser = (self.browser_class or BrowserDispatcher)(
                 self.server,
@@ -177,7 +224,14 @@ class ChromiumBrowserTypeDispatcher(Dispatcher):
                 layout=keyboard_layout,
                 pointer_draws=pointer_draws,
                 browser_name="chromium",
+                declared_screen=declared_screen,
+                declared_usable_viewport=declared_usable_viewport,
+                declared_max_touch_points=declared_max_touch_points,
+                persona_file=persona_file,
+                persona_snapshot=persona_snapshot,
             )
+            browser._shutdown_wired = True
+            browser_holder.append(browser)
         except BaseException:
             conn.close()
             raise

@@ -34,6 +34,7 @@ import http
 import json
 import os
 import pathlib
+import re
 import uuid
 import queue
 import sys
@@ -42,6 +43,7 @@ import secrets
 import threading
 import collections
 import time
+import urllib.parse
 import warnings
 from typing import Tuple, Any, Callable, Dict, List, Optional
 
@@ -50,18 +52,25 @@ from invisible_core.juggler import connection as juggler
 from invisible_core.juggler.actions import Actions
 from invisible_core.juggler.deadline import Deadline
 from . import _bindings, dialogs
+from . import perimeter
+from ._aria_yaml import (
+    AriaSnapshotError,
+    parse_aria_snapshot,
+    render_aria_snapshot_as_yaml,
+)
 from ._reaped import SessionRemoval
 from ._threads import ThreadStarterLease
 from .pointer import Pointer
-from .dispatcher import (Dispatcher, ExpectNotMet, ProtocolException,
+from .dispatcher import (Deferred, Dispatcher, ExpectNotMet, ProtocolException,
                          Server, current_call)
 from invisible_core.juggler.injected import (CALLER_WORLD, ContextDestroyed,
-                                             EvaluationError, InjectedScript,
-                                             UTILITY_WORLD, js_truthy)
+                                             EvaluationError, FrameDetached,
+                                             InjectedScript, UTILITY_WORLD,
+                                             js_truthy)
 from invisible_core.juggler.keyboard import MODIFIER_MASK
 from invisible_core.juggler.keyboard import layouts_for as keyboard_layouts_for
 from invisible_core.juggler.keyboard import profiles_pref
-from invisible_core.juggler.lifecycle import Lifecycle
+from invisible_core.juggler.lifecycle import Lifecycle, NavigationError
 
 # ⛔ RE-EXPORTED ON PURPOSE, not merely imported. These leaf helpers moved out
 # of this file so that the classes below read as one story instead of being
@@ -78,7 +87,20 @@ from ._marshal import (_js_number, _as_script, _button, _caller_timeout,
 # ⛔ THE PARSER IS THE CORE'S, and briefly it was not: a copy of it lived
 # here for the length of one fix. Two readings of what a proxy is would be
 # the same duplication that produced the defect, one layer down.
-from invisible_core import SessionLocale, parse_proxy
+from invisible_core import (
+    COMPOSER_STAMP_PREF,
+    CURRENT_COMPOSER_STAMP,
+    ProxyEndpoint,
+    SessionLocale,
+    parse_proxy,
+    usable_viewport_for_panel,
+    validate_composed_prefs_stamp,
+    validate_live_persona_update,
+    validate_profile_dir,
+    validate_viewport_dict,
+    validate_viewport_for_screen,
+    validate_windows_timezone,
+)
 from invisible_core._proxy import UDP_EXIT_VALUES
 from invisible_core._udp_exit import UdpExitCache, context_proxy_command, launch_proxy_command, stun_servers
 
@@ -273,6 +295,10 @@ UDP_EXIT_PREF = "invisible.server.udp_exit"
 #: session's language AND country (`keyboard.profiles_for`). Server-only, like
 #: the seed: taken out of the prefs before the profile is written.
 from invisible_core.juggler.keyboard import KEYBOARD_LAYOUT_PREF  # noqa: E402
+#: Server-only carrier prefs for the live persona watcher (Slice S13); stripped
+#: before writing `user.js` so they never reach the browser profile.
+PERSONA_FILE_PREF = "invisible.server.persona_file"
+PERSONA_SNAPSHOT_PREF = "invisible.server.persona_snapshot"
 
 
 def take_session_motion(prefs: Dict) -> tuple:
@@ -295,11 +321,117 @@ def take_session_motion(prefs: Dict) -> tuple:
     budget_ms = rest.pop(MOTION_BUDGET_PREF, None)
     rest.pop(POINTER_PREF, None)
     rest.pop(COMPOSED_PREF, None)
+    rest.pop(COMPOSER_STAMP_PREF, None)
     rest.pop(UDP_STUN_PREF, None)
     rest.pop(UDP_EXIT_PREF, None)
+    rest.pop(PERSONA_FILE_PREF, None)
+    rest.pop(PERSONA_SNAPSHOT_PREF, None)
     return (rest,
             (None if seed is None else int(seed)),
             (None if budget_ms is None else int(budget_ms) / 1000.0))
+
+
+def session_persona_config(prefs: Dict) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
+    """Read the live persona file path and initial snapshot before `take_session_motion` strips them."""
+    raw_file = prefs.get(PERSONA_FILE_PREF)
+    persona_file = str(raw_file) if isinstance(raw_file, str) and raw_file.strip() else None
+    raw_snap = prefs.get(PERSONA_SNAPSHOT_PREF)
+    snapshot: Optional[Dict[str, Any]] = None
+    if isinstance(raw_snap, dict):
+        snapshot = dict(raw_snap)
+    elif isinstance(raw_snap, str) and raw_snap.strip():
+        try:
+            parsed = json.loads(raw_snap)
+            if isinstance(parsed, dict):
+                snapshot = parsed
+        except ValueError:
+            snapshot = None
+    return persona_file, snapshot
+
+
+def _extract_declared_persona_geometry(
+    prefs: Dict[str, Any],
+) -> Tuple[Optional[Tuple[int, int]], Optional[Tuple[int, int]], Optional[int]]:
+    """Extract (declared_screen, declared_usable_viewport, declared_max_touch_points) from composed prefs."""
+    sw = prefs.get("zoom.stealth.screen.width")
+    sh = prefs.get("zoom.stealth.screen.height")
+    declared_screen: Optional[Tuple[int, int]] = None
+    if type(sw) is int and type(sh) is int and sw > 0 and sh > 0:
+        declared_screen = (sw, sh)
+
+    usable_vp: Optional[Tuple[int, int]] = None
+    dw = prefs.get("zoom.stealth.screen.device_width")
+    dh = prefs.get("zoom.stealth.screen.device_height")
+    dpr_raw = prefs.get("layout.css.devPixelsPerPx")
+    taskbar_raw = prefs.get("zoom.stealth.screen.taskbar_px", 48)
+    taskbar_px = taskbar_raw if (type(taskbar_raw) is int and taskbar_raw >= 0) else 48
+    dpr: Optional[float] = None
+    if dpr_raw is not None:
+        try:
+            parsed_dpr = float(dpr_raw)
+            if parsed_dpr > 0:
+                dpr = parsed_dpr
+        except (TypeError, ValueError):
+            dpr = None
+
+    if type(dw) is int and type(dh) is int and dw > 0 and dh > 0 and dpr is not None:
+        try:
+            usable_vp = usable_viewport_for_panel(dw, dh, dpr, taskbar_px)
+        except ValueError:
+            avail_dh = prefs.get("zoom.stealth.screen.avail_device_height")
+            max_ui = prefs.get("zoom.stealth.screen.maximized_ui")
+            if (
+                declared_screen is not None
+                and type(avail_dh) is int
+                and type(max_ui) is int
+                and avail_dh > max_ui
+            ):
+                usable_h = int((avail_dh - max_ui) / dpr + 0.5)
+                if usable_h > 0:
+                    usable_vp = (declared_screen[0], usable_h)
+    if usable_vp is None and declared_screen is not None:
+        eff_dpr = dpr if dpr is not None else 1.0
+        try:
+            usable_vp = usable_viewport_for_panel(
+                int(round(declared_screen[0] * eff_dpr)),
+                int(round(declared_screen[1] * eff_dpr)),
+                eff_dpr,
+                taskbar_px,
+            )
+        except ValueError:
+            usable_vp = declared_screen
+
+    raw_touch = prefs.get("zoom.stealth.max_touch_points")
+    declared_touch: Optional[int] = raw_touch if type(raw_touch) is int else None
+    return declared_screen, usable_vp, declared_touch
+
+
+def _proxy_dict_and_caps(
+    raw_proxy: Any,
+) -> Tuple[Dict[str, Any], Optional[bool], Optional[bool]]:
+    """Normalize a proxy dict or ProxyEndpoint into (proxy_dict, connect_by_name, port80_connect)."""
+    if isinstance(raw_proxy, ProxyEndpoint):
+        scheme = "socks5" if raw_proxy.type == "socks" else raw_proxy.type
+        host = f"[{raw_proxy.host}]" if ":" in raw_proxy.host else raw_proxy.host
+        d: Dict[str, Any] = {"server": f"{scheme}://{host}:{raw_proxy.port}"}
+        if raw_proxy.username:
+            d["username"] = raw_proxy.username
+        if raw_proxy.password:
+            d["password"] = raw_proxy.password
+        if raw_proxy.bypass:
+            d["bypass"] = ",".join(raw_proxy.bypass)
+        return d, raw_proxy.connect_by_name, raw_proxy.port80_connect
+    return raw_proxy, None, None
+
+
+def _refuse_tap_if_no_touch_hardware(browser: Any) -> None:
+    """Refuse touch tap gestures when the persona declares max_touch_points == 0."""
+    if getattr(browser, "declared_max_touch_points", None) == 0:
+        raise ProtocolException(
+            "tap() is not supported when hasTouch is unavailable on a desktop persona "
+            "with max_touch_points == 0: use click() instead "
+            "(or pin hardware.max_touch_points > 0 at launch)"
+        )
 
 
 def session_udp_stun_servers(prefs: Dict) -> Optional[list]:
@@ -350,8 +482,15 @@ def session_for_launch(prefs: Dict, executable: str, proxy: Optional[Dict] = Non
     measures there (timezone, locale) and the network it declares are the proxy's,
     not this machine's. The engine is told the proxy by `op_launch`, as before.
     """
-    if COMPOSED_PREF in prefs:
-        return dict(prefs), {}
+    if COMPOSED_PREF in prefs or COMPOSER_STAMP_PREF in prefs:
+        try:
+            validate_composed_prefs_stamp(prefs)
+        except ValueError as exc:
+            raise ProtocolException(
+                "refusing stale or un-stamped composed firefoxUserPrefs: %s" % exc
+            ) from exc
+        if COMPOSED_PREF in prefs:
+            return dict(prefs), {}
     from invisible_playwright._session import _is_explicit_tag, default_session
     extra: Dict[str, Any] = {}
     if timezone:
@@ -599,6 +738,265 @@ _QUERY_IN = ("(injected, root, selector, strict) => injected.querySelector("
              "injected.parseSelector(selector), root, strict) || null")
 _QUERY_ALL_IN = ("(injected, root, selector) => injected.querySelectorAll("
                  "injected.parseSelector(selector), root)")
+_SCROLL_CONTENTS_FALLBACK_JS = (
+    "(el) => {"
+    "  if (!el || !el.isConnected) return 'error:notconnected';"
+    "  const win = el.ownerDocument && el.ownerDocument.defaultView;"
+    "  const st = win && win.getComputedStyle ? win.getComputedStyle(el) : null;"
+    "  if (!st || st.display !== 'contents') return 'error:notvisible';"
+    "  const stack = [];"
+    "  for (let i = el.childNodes.length - 1; i >= 0; i--) stack.push(el.childNodes[i]);"
+    "  let target = null;"
+    "  while (stack.length) {"
+    "    const n = stack.pop();"
+    "    if (n.nodeType === 1) {"
+    "      const nst = win.getComputedStyle(n);"
+    "      if (nst && nst.display === 'none') continue;"
+    "      if (n.getClientRects && n.getClientRects().length > 0) { target = n; break; }"
+    "      for (let i = n.childNodes.length - 1; i >= 0; i--) stack.push(n.childNodes[i]);"
+    "    } else if (n.nodeType === 3 && n.nodeValue && n.nodeValue.trim()) {"
+    "      const range = el.ownerDocument.createRange();"
+    "      range.selectNodeContents(n);"
+    "      if (range.getClientRects().length > 0) { target = n.parentElement; break; }"
+    "    }"
+    "  }"
+    "  if (!target) return 'error:notvisible';"
+    "  while (target && target.getClientRects && target.getClientRects().length === 0)"
+    "    target = target.parentElement;"
+    "  if (!target) return 'error:notvisible';"
+    "  target.scrollIntoView({block: 'center', inline: 'center', behavior: 'instant'});"
+    "  return 'done';"
+    "}"
+)
+_JS_STACK_FRAME_RE = re.compile(
+    r"^(?:\s+at\s+\S|[A-Za-z0-9_$.<>]*@.*:\d+(?::\d+)?$)"
+)
+_ARIA_REF_FRAME_RE = re.compile(r"^aria-ref=f(\d+)e\d+(?:\s*>>\s*|$)")
+_FRAME_CTRL_RE = re.compile(
+    r"(?:^|\s*>>\s*)internal:control=(enter-frame|any-frame)(?:\s*>>\s*|$)"
+)
+_COUNT_MATCHES_IN = (
+    "(injected, root, selector) => {"
+    "  const parsed = injected.parseSelector(selector);"
+    "  return injected.querySelectorAll(parsed, root || document).length;"
+    "}"
+)
+_CHILD_IFRAMES_IN = (
+    "(injected, root) => {"
+    "  const out = [];"
+    "  const node = root || document;"
+    "  if (node && node.nodeType === 1 && (node.tagName === 'IFRAME' || node.tagName === 'FRAME'))"
+    "    out.push(node);"
+    "  if (node && node.querySelectorAll)"
+    "    for (const el of node.querySelectorAll('iframe, frame')) out.push(el);"
+    "  return out;"
+    "}"
+)
+
+
+_COMPOSITE_ENGINES = (
+    "internal:or=",
+    "internal:and=",
+    "internal:has=",
+    "internal:has-not=",
+    "internal:chain=",
+)
+
+
+def _split_selector_parts(selector: str) -> List[str]:
+    """Split a Playwright selector on top-level ` >> ` respecting quoted strings."""
+    parts: List[str] = []
+    buf: List[str] = []
+    i = 0
+    n = len(selector)
+    quote: Optional[str] = None
+    while i < n:
+        ch = selector[i]
+        if quote is not None:
+            buf.append(ch)
+            if ch == "\\" and i + 1 < n:
+                i += 1
+                buf.append(selector[i])
+            elif ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == ">" and i + 1 < n and selector[i + 1] == ">":
+            parts.append("".join(buf).strip())
+            buf = []
+            i += 2
+            continue
+        buf.append(ch)
+        i += 1
+    parts.append("".join(buf).strip())
+    return [p for p in parts if p]
+
+
+def _rewrite_composite_part(
+    part: str,
+    outer_enter_prefix: str,
+    raw_selector: str,
+    as_locator: Optional[Callable[[str], str]] = None,
+) -> str:
+    """Validate composite selector operands (`internal:or=`, `internal:and=`,
+    `internal:has=`, `internal:has-not=`, `internal:chain=`): refuse nested
+    `internal:control=any-frame` and strip a matching outer `enter-frame`
+    prefix from `internal:or=` / `internal:and=` operands."""
+    for prefix in _COMPOSITE_ENGINES:
+        if not part.startswith(prefix):
+            continue
+        payload = part[len(prefix):]
+        try:
+            inner = json.loads(payload)
+        except Exception:
+            return part
+        if not isinstance(inner, str):
+            return part
+        if "internal:control=any-frame" in inner:
+            loc = as_locator(raw_selector) if callable(as_locator) else raw_selector
+            raise ProtocolException(
+                f'frameLocator() is not allowed inside composite locators, while querying "{loc}"'
+            )
+        if (
+            outer_enter_prefix
+            and prefix in ("internal:or=", "internal:and=")
+            and inner.startswith(outer_enter_prefix)
+        ):
+            stripped = inner[len(outer_enter_prefix):].strip()
+            return prefix + json.dumps(stripped, ensure_ascii=False)
+        return part
+    return part
+
+
+def _split_frame_selector(
+    selector: str,
+    *,
+    as_locator: Optional[Callable[[str], str]] = None,
+) -> List[Tuple[str, str]]:
+    """Split a Playwright selector on top-level `internal:control=enter-frame`
+    and `internal:control=any-frame` boundaries."""
+    if "internal:control=enter-frame" not in selector and "internal:control=any-frame" not in selector:
+        return [("tail", selector)]
+    parts = _split_selector_parts(selector)
+    steps: List[Tuple[str, str]] = []
+    buf: List[str] = []
+    enter_prefixes: List[str] = []
+    for part in parts:
+        if part == "internal:control=enter-frame":
+            head = " >> ".join(buf)
+            steps.append(("enter-frame", head))
+            if head:
+                enter_prefixes.append(head + " >> internal:control=enter-frame >> ")
+            buf = []
+        elif part == "internal:control=any-frame":
+            head = " >> ".join(buf)
+            steps.append(("any-frame", head))
+            buf = []
+        else:
+            buf.append(part)
+    if not buf and steps and steps[-1][0] == "any-frame":
+        raise ProtocolException("Selector cannot be empty after frameLocator()")
+    outer_enter_prefix = "".join(enter_prefixes)
+    rewritten_tail = [
+        _rewrite_composite_part(p, outer_enter_prefix, selector, as_locator=as_locator)
+        for p in buf
+    ]
+    steps.append(("tail", " >> ".join(rewritten_tail)))
+    return steps
+
+
+def _strip_js_stack(text: str) -> str:
+    """Strip trailing JS stack trace lines while preserving multi-line error
+    bodies such as Playwright's `strict mode violation` element listing."""
+    lines = str(text or "").splitlines()
+    kept: List[str] = []
+    for idx, line in enumerate(lines):
+        if idx > 0 and _JS_STACK_FRAME_RE.match(line):
+            break
+        kept.append(line)
+    msg = "\n".join(kept).rstrip()
+    if msg.startswith("Error: "):
+        msg = msg[len("Error: "):]
+    return msg
+
+
+def _prefix_timeout(exc: BaseException, timeout_s: Optional[float], *,
+                    suffix: str = "") -> TimeoutError:
+    msg = str(exc)
+    if timeout_s is not None:
+        prefix = f"Timeout {round(timeout_s * 1000)}ms exceeded."
+        if prefix not in msg:
+            msg = f"{prefix}\n{msg}" if msg else prefix
+    if suffix and suffix not in msg:
+        msg = f"{msg}{suffix}"
+    return TimeoutError(msg)
+
+
+def _run_in_frame(
+    frame: Any,
+    params: Dict,
+    fn: Callable[[str, str, Optional[float]], Any],
+    *,
+    needs_visible_frame: bool = False,
+) -> Any:
+    """Resolve a selector across frames (waiting up to timeout), check
+    ancestor iframe visibility when required, and retry on `FrameDetached`.
+
+    Written as a module-level helper so unit tests that invoke unbound
+    `FrameDispatcher.op_*(stub, params)` with a minimal stand-in carrying only
+    `enter_frames` work without inheriting `FrameDispatcher`.
+    """
+    raw_selector = params["selector"]
+    if not isinstance(frame, FrameDispatcher) or "enter_frames" in frame.__dict__:
+        frame_id, selector = frame.enter_frames(raw_selector)
+        return fn(frame_id, selector, frame._timeout(params))
+    timeout_s = frame._timeout(params)
+    if not frame._has_frame_control(raw_selector):
+        return fn(frame.frame_id, raw_selector, timeout_s)
+    deadline = Deadline(timeout_s)
+    force = frame._act_opts(params)["force"]
+    while True:
+        frame_id, selector = frame._resolve_frame_impl(
+            raw_selector, deadline=deadline, allow_missing=False
+        )
+        assert frame_id is not None
+        if (
+            needs_visible_frame
+            and frame_id != frame.frame_id
+            and not force
+            and not frame._is_frame_visible(frame_id)
+        ):
+            if deadline.passed():
+                ms = round((timeout_s or 0) * 1000)
+                raise TimeoutError(
+                    f"Timeout {ms}ms exceeded.\n"
+                    f"Call log:\n  - element is inside a hidden frame, retrying"
+                )
+            time.sleep(deadline.slice(0.05))
+            continue
+        try:
+            return fn(frame_id, selector, deadline.left())
+        except FrameDetached:
+            if deadline.passed() or not frame._has_frame_control(raw_selector):
+                raise
+            time.sleep(deadline.slice(0.05))
+        except (EvaluationError, ProtocolException) as exc:
+            msg = str(exc)
+            if (
+                "strict mode violation" in msg
+                and frame._has_frame_control(raw_selector)
+                and "waiting for " not in msg
+            ):
+                loc = frame._as_locator_safe(raw_selector)
+                raise ProtocolException(
+                    f"{msg}\nCall log:\n  - waiting for {loc}"
+                ) from exc
+            raise
 #: Playwright's own sentence for a node that is no longer in the document (`throwElementIsNotAttached`).
 _NOT_ATTACHED = "Element is not attached to the DOM"
 #: The waits between the turns of an action that retries, in seconds (`ElementHandle._retryAction`: 0, 20, 100, 100, then 500 ms for every turn after).
@@ -645,7 +1043,7 @@ class _Predicate:
         #: world has new objects, so a new one.
         self.argument: Optional[Argument] = None
 
-    def turn(self) -> Optional[Dict]:
+    def turn(self, receivers=()) -> Optional[Dict]:
         """The value as a RemoteObject when JavaScript judges it truthy, None
         when not; a falsy object is released here. `ContextDestroyed` passes
         through, and any other failure releases the function first."""
@@ -664,7 +1062,7 @@ class _Predicate:
                 self.argument = Argument(injected, context, self.frame_id,
                                          self.params.get("arg"), self.objects)
             return self._judged(context, _call_callers_function(
-                injected, context, self.function[1], (), self.argument,
+                injected, context, self.function[1], receivers, self.argument,
                 by_value=False))
         except ContextDestroyed:
             self.function = None
@@ -795,11 +1193,68 @@ class ElementHandleDispatcher(Dispatcher):
         "isChecked": "op_is_checked",
         "isEditable": "op_is_editable",
         "waitForElementState": "op_wait_for_element_state",
+        "waitForSelector": "op_wait_for_selector",
         "dblclick": "op_dblclick",
         "tap": "op_tap",
         "selectText": "op_select_text",
         "dispatchEvent": "op_dispatch_event",
     }
+    _LATER_METHODS = frozenset(("waitForSelector",))
+
+    def answers_later(self, method: str, params: Dict) -> bool:
+        return method in self._LATER_METHODS
+
+    def call(self, method: str, params: Dict) -> Any:
+        page = getattr(getattr(self, "frame", None), "page", None)
+        if method != "dispose" and getattr(page, "_crashed", False):
+            raise juggler.TargetClosedError("Page crashed")
+        try:
+            result = super().call(method, params)
+        except (
+            juggler.TargetClosedError,
+            juggler.ProtocolError,
+            ContextDestroyed,
+            FrameDetached,
+            NavigationError,
+        ) as exc:
+            if method != "dispose" and getattr(page, "_crashed", False):
+                raise juggler.TargetClosedError("Page crashed") from exc
+            if (
+                isinstance(exc, juggler.ProtocolError)
+                and "did not handle mouse event" in str(exc)
+                and (getattr(page, "_announced_closed", False) or getattr(page, "disposed", False))
+            ):
+                raise juggler.TargetClosedError(
+                    "Target page, context or browser has been closed"
+                ) from exc
+            raise
+        if isinstance(result, Deferred) and method != "dispose":
+            orig_work = result._work
+
+            def _wrapped() -> Any:
+                try:
+                    return orig_work()
+                except (
+                    juggler.TargetClosedError,
+                    juggler.ProtocolError,
+                    ContextDestroyed,
+                    FrameDetached,
+                    NavigationError,
+                ) as exc:
+                    if getattr(page, "_crashed", False):
+                        raise juggler.TargetClosedError("Page crashed") from exc
+                    if (
+                        isinstance(exc, juggler.ProtocolError)
+                        and "did not handle mouse event" in str(exc)
+                        and (getattr(page, "_announced_closed", False) or getattr(page, "disposed", False))
+                    ):
+                        raise juggler.TargetClosedError(
+                            "Target page, context or browser has been closed"
+                        ) from exc
+                    raise
+
+            result._work = _wrapped
+        return result
 
     def __init__(self, server, frame: "FrameDispatcher", object_id: str,
                  preview: str = "", *, world: str = "utility",
@@ -1000,6 +1455,91 @@ class ElementHandleDispatcher(Dispatcher):
     def op_eval_on_selector_all(self, params: Dict) -> Any:
         return self.frame._eval_on_selector_all(params, root=self.object_id)
 
+    def op_wait_for_selector(self, params: Dict) -> Any:
+        """Wait for a descendant selector inside this element handle."""
+        raw_selector = params["selector"]
+        state = params.get("state") or "visible"
+        timeout_s = self.frame._timeout(params)
+        strict = self.frame._act_opts(params)["strict"]
+        deadline = Deadline(timeout_s)
+        while True:
+            try:
+                connected = self.injected.call(
+                    self.frame.frame_id,
+                    "(injected, el) => !!(el && el.isConnected)",
+                    {"objectId": self.object_id},
+                    timeout=deadline.left(),
+                )
+            except ContextDestroyed:
+                raise
+            except (EvaluationError, juggler.ProtocolError) as exc:
+                emsg = str(exc)
+                if any(
+                    m in emsg
+                    for m in ("notconnected", "detached", "Cannot find object", "not attached")
+                ):
+                    connected = False
+                else:
+                    raise
+            if not connected:
+                if state in ("hidden", "detached"):
+                    return {"element": None}
+                raise ProtocolException(_NOT_ATTACHED)
+
+            frame_id, sel = self.frame._resolve_frame(
+                raw_selector, root=self.object_id, allow_missing=True
+            )
+            if frame_id is None:
+                if state in ("hidden", "detached"):
+                    return {"element": None}
+            else:
+                scope = self.frame._scope(frame_id, self.object_id)
+                matched = self.frame._first(frame_id, sel, scope, strict=strict)
+                if state == "detached":
+                    if not matched:
+                        return {"element": None}
+                    self.injected.dispose(frame_id, matched)
+                elif state == "hidden":
+                    if not matched:
+                        return {"element": None}
+                    try:
+                        frame_vis = (
+                            True
+                            if frame_id == self.frame.frame_id
+                            else self.frame._is_frame_visible(frame_id)
+                        )
+                        if not frame_vis or self.injected.element_state(
+                            frame_id, matched, "hidden"
+                        ):
+                            return {"element": None}
+                    finally:
+                        self.injected.dispose(frame_id, matched)
+                elif matched:
+                    if state == "attached":
+                        handle = ElementHandleDispatcher(
+                            self.server, self.page.frame_for(frame_id), matched
+                        )
+                        return {"element": handle.channel}
+                    frame_vis = (
+                        True
+                        if frame_id == self.frame.frame_id
+                        else self.frame._is_frame_visible(frame_id)
+                    )
+                    if frame_vis and self.injected.element_state(
+                        frame_id, matched, "visible"
+                    ):
+                        handle = ElementHandleDispatcher(
+                            self.server, self.page.frame_for(frame_id), matched
+                        )
+                        return {"element": handle.channel}
+                    self.injected.dispose(frame_id, matched)
+            if deadline.passed():
+                ms = round((timeout_s or 0) * 1000)
+                raise TimeoutError(
+                    f"Timeout {ms}ms exceeded. Waiting for {raw_selector!r} to be {state}"
+                )
+            time.sleep(deadline.slice(0.05))
+
     def _state(self, state: str, *, if_detached: Optional[bool] = None) -> bool:
         """The state of THIS node, read once and not waited for (stock's
         `Frame._elementState` with `:scope`). A node that is not in the
@@ -1051,7 +1591,7 @@ class ElementHandleDispatcher(Dispatcher):
                 raise ProtocolException(_NOT_ATTACHED)
             if deadline.passed():
                 raise TimeoutError(
-                    "Timeout %dms exceeded waiting for the element to be %s"
+                    "Timeout %dms exceeded. Waiting for the element to be %s"
                     % (round(deadline.seconds * 1000), state))
             time.sleep(deadline.slice(_RETRY_WAITS[min(turn, len(_RETRY_WAITS) - 1)]))
             turn += 1
@@ -1176,9 +1716,96 @@ class ElementHandleDispatcher(Dispatcher):
         every node [B184] and the core scrolled with a script in the page.
         A `rect` in the call is handed on; the public method sends none.
         """
-        self.injected.scroll_into_view(self.frame.frame_id, self.object_id,
-                                       params.get("rect"))
-        return None
+        timeout_s = self.frame._timeout(params)
+        deadline = Deadline(timeout_s)
+        rect = params.get("rect")
+        reason = "element is not visible"
+        while True:
+            try:
+                state_res = self.injected.element_states(
+                    self.frame.frame_id, self.object_id, ["stable"]
+                )
+            except (EvaluationError, juggler.ProtocolError) as exc:
+                emsg = str(exc)
+                if any(
+                    m in emsg
+                    for m in (
+                        "notconnected",
+                        "detached",
+                        "Cannot find object",
+                        "not attached",
+                    )
+                ):
+                    raise ProtocolException(_NOT_ATTACHED) from exc
+                raise
+            if isinstance(state_res, dict) and not state_res.get("ok"):
+                missing = str(state_res.get("missing") or "")
+                if "notconnected" in missing:
+                    raise ProtocolException(_NOT_ATTACHED)
+                reason = (
+                    "element is not stable"
+                    if missing == "stable"
+                    else f"element is not {missing or 'visible'}"
+                )
+            else:
+                try:
+                    self.injected.scroll_into_view(
+                        self.frame.frame_id, self.object_id, rect
+                    )
+                    return None
+                except (juggler.ProtocolError, EvaluationError) as exc:
+                    emsg = str(exc)
+                    if (
+                        "detached" in emsg
+                        or "notconnected" in emsg
+                        or "Cannot find object" in emsg
+                    ):
+                        raise ProtocolException(_NOT_ATTACHED) from exc
+                    if (
+                        "does not have a layout object" in emsg
+                        or "not visible" in emsg.lower()
+                    ):
+                        ctx_id = self.injected.contexts.get(
+                            (self.frame.frame_id, UTILITY_WORLD)
+                        )
+                        fb = "error:notvisible"
+                        if ctx_id is not None:
+                            try:
+                                r = self.injected.call_raw(
+                                    ctx_id,
+                                    _SCROLL_CONTENTS_FALLBACK_JS,
+                                    [{"objectId": self.object_id}],
+                                    by_value=True,
+                                    timeout=deadline.left(),
+                                )
+                                fb = (
+                                    r.get("value")
+                                    if isinstance(r, dict)
+                                    else "error:notvisible"
+                                )
+                            except (
+                                ContextDestroyed,
+                                EvaluationError,
+                                juggler.ProtocolError,
+                            ):
+                                fb = "error:notvisible"
+                        if fb == "done":
+                            return None
+                        if fb == "error:notconnected":
+                            raise ProtocolException(_NOT_ATTACHED)
+                        reason = "element is not visible"
+                    else:
+                        raise
+            if deadline.passed():
+                ms = round((timeout_s or 0) * 1000)
+                raise TimeoutError(
+                    f"Timeout {ms}ms exceeded.\n"
+                    f"Call log:\n"
+                    f"  - attempting scroll into view action\n"
+                    f"  - retrying scroll into view action\n"
+                    f"    - {reason}"
+                )
+            time.sleep(deadline.slice(0.05))
 
     def op_screenshot(self, params: Dict) -> Any:
         """A picture of this element: scroll it into view, take its box, and
@@ -1216,7 +1843,7 @@ class ElementHandleDispatcher(Dispatcher):
         bottom = _round_px(box["y"] + scroll["y"] + box["height"])
         clip = {"x": left, "y": top,
                 "width": max(right - left, 1), "height": max(bottom - top, 1)}
-        return page.op_screenshot(dict(params, clip=clip))
+        return page.op_screenshot(dict(params, clip=clip, _document_clip=True))
 
     def op_owner_frame(self, params: Dict) -> Any:
         return {"frame": self.frame.channel}
@@ -1314,6 +1941,9 @@ class ElementHandleDispatcher(Dispatcher):
         return None
 
     def op_tap(self, params: Dict) -> Any:
+        _refuse_tap_if_no_touch_hardware(
+            getattr(getattr(self.frame.page, "context", None), "browser", None)
+        )
         self._by_hand(params, lambda position, timeout: self.frame.actions.tap(
             _HANDLE, **{**self._act_args(params), "timeout": timeout}, position=position))
         return None
@@ -1443,6 +2073,33 @@ class FrameDispatcher(Dispatcher):
         "addScriptTag": "op_add_script_tag",
         "addStyleTag": "op_add_style_tag",
     }
+    _LATER_METHODS = frozenset((
+        "goto",
+        "setContent",
+        "waitForLoadState",
+        "waitForSelector",
+        "waitForFunction",
+        "waitForTimeout",
+        "expect",
+        "click",
+        "dblclick",
+        "hover",
+        "tap",
+        "check",
+        "uncheck",
+        "fill",
+        "type",
+        "press",
+        "focus",
+        "selectOption",
+        "selectText",
+        "setInputFiles",
+        "dragAndDrop",
+        "dispatchEvent",
+    ))
+
+    def answers_later(self, method: str, params: Dict) -> bool:
+        return method in self._LATER_METHODS
 
     #: ⛔ A FRAME THAT LEFT THE PAGE STAYS HERE, and answers every call with Playwright's own error. The driver never
     #: disposes a Frame when it detaches (it disposes the Page, the contexts, the handles; the frames go with the page,
@@ -1497,21 +2154,68 @@ class FrameDispatcher(Dispatcher):
     def call(self, method: str, params: Dict) -> Any:
         if self.detached:
             raise ProtocolException("Frame was detached")
-        if getattr(getattr(self, "page", None), "_crashed", False) and method not in (
+        page = getattr(self, "page", None)
+        if getattr(page, "_crashed", False) and method not in (
             "goto",
             "waitForTimeout",
             "setTestIdAttributeName",
             "registerSelectorEngine",
         ):
-            raise ProtocolException("Page crashed")
-        return super().call(method, params)
+            raise juggler.TargetClosedError("Page crashed")
+        try:
+            result = super().call(method, params)
+        except (
+            juggler.TargetClosedError,
+            juggler.ProtocolError,
+            ContextDestroyed,
+            FrameDetached,
+            NavigationError,
+        ) as exc:
+            if getattr(page, "_crashed", False):
+                raise juggler.TargetClosedError("Page crashed") from exc
+            if (
+                isinstance(exc, juggler.ProtocolError)
+                and "did not handle mouse event" in str(exc)
+                and (getattr(page, "_announced_closed", False) or getattr(page, "disposed", False))
+            ):
+                raise juggler.TargetClosedError(
+                    "Target page, context or browser has been closed"
+                ) from exc
+            raise
+        if isinstance(result, Deferred):
+            orig_work = result._work
+
+            def _wrapped() -> Any:
+                try:
+                    return orig_work()
+                except (
+                    juggler.TargetClosedError,
+                    juggler.ProtocolError,
+                    ContextDestroyed,
+                    FrameDetached,
+                    NavigationError,
+                ) as exc:
+                    if getattr(page, "_crashed", False):
+                        raise juggler.TargetClosedError("Page crashed") from exc
+                    if (
+                        isinstance(exc, juggler.ProtocolError)
+                        and "did not handle mouse event" in str(exc)
+                        and (getattr(page, "_announced_closed", False) or getattr(page, "disposed", False))
+                    ):
+                        raise juggler.TargetClosedError(
+                            "Target page, context or browser has been closed"
+                        ) from exc
+                    raise
+
+            result._work = _wrapped
+        return result
 
     def gc_bucket(self) -> str:
         """Playwright counts the main frame and the others apart (`frameDispatcher.ts`)."""
         return "MainFrame" if getattr(self, "parent_frame", None) is None else "Frame"
 
     def __init__(self, server, page: "PageDispatcher", frame_id: str,
-                 url: str = "about:blank", name: str = "",
+                 url: str = "", name: str = "",
                  load_states: Optional[List[str]] = None,
                  parent_frame: Optional["FrameDispatcher"] = None,
                  told_commit: Any = None) -> None:
@@ -1521,6 +2225,12 @@ class FrameDispatcher(Dispatcher):
         #: and with the same name differ only by this (`PageDispatcher._reconcile_frame`).
         self.told_commit = told_commit
         self.parent_frame = parent_frame
+        if parent_frame is None:
+            self._frame_seq = 0
+        else:
+            next_seq = getattr(page, "_next_frame_seq", 0) + 1
+            page._next_frame_seq = next_seq
+            self._frame_seq = next_seq
         #: ⛔ Kept here because the INITIALIZER is a snapshot: the client reads
         #: the url from it once, at creation, and afterwards only from
         #: `navigated` events. A frame created before it navigates keeps an
@@ -1581,6 +2291,18 @@ class FrameDispatcher(Dispatcher):
         evaluation, and only when the context has a base."""
         base = self.page.context.options.get("baseURL")
         if not base:
+            if (
+                isinstance(url, str)
+                and url
+                and "://" not in url
+                and re.match(
+                    r"^(?:localhost(?::\d+)?|\[[^\]]+\](?::\d+)?|"
+                    r"[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+(?::\d+)?|"
+                    r"[a-zA-Z0-9-]+:\d+)(?:/|\?|#|$)",
+                    url,
+                )
+            ):
+                return "http://" + url
             return url
         return self.injected.call(
             self.frame_id,
@@ -1590,13 +2312,44 @@ class FrameDispatcher(Dispatcher):
 
     def op_goto(self, params: Dict) -> Any:
         page = getattr(self, "page", None)
+        target_url = self._navigation_url(params["url"])
+        if params.get("referer") is not None and page is not None:
+            page_headers = getattr(page, "_extra_headers", None) or ()
+            ctx_headers = (
+                getattr(getattr(page, "context", None), "options", None) or {}
+            ).get("extraHTTPHeaders") or ()
+            for hdr in (*page_headers, *ctx_headers):
+                if (
+                    isinstance(hdr, dict)
+                    and str(hdr.get("name") or "").lower() == "referer"
+                ):
+                    raise ProtocolException(
+                        f'"referer" is already specified as extra HTTP header at {target_url}'
+                    )
         if page is not None and getattr(self, "parent_frame", None) is None:
             page._crashed = False
-        result = self.lifecycle.goto(
-            self._navigation_url(params["url"]), frame_id=self.frame_id,
-            until=params.get("waitUntil") or "load",
-            timeout=self._timeout(params),
-            referer=params.get("referer"))
+            clear_crashed = getattr(self.lifecycle, "clear_crashed", None)
+            if clear_crashed is not None:
+                clear_crashed()
+            inj_clear = getattr(getattr(page, "injected", None), "clear_crashed", None)
+            if inj_clear is not None:
+                inj_clear()
+        timeout_s = self._timeout(params)
+        try:
+            result = self.lifecycle.goto(
+                target_url, frame_id=self.frame_id,
+                until=params.get("waitUntil") or "load",
+                timeout=timeout_s,
+                referer=params.get("referer"))
+        except (TimeoutError, juggler.ReplyTimeout) as exc:
+            raise _prefix_timeout(
+                exc, timeout_s, suffix=f" at {target_url}" if target_url else ""
+            ) from exc
+        except (NavigationError, juggler.ProtocolError) as exc:
+            msg = str(exc)
+            if target_url and target_url not in msg:
+                msg = f"{msg} at {target_url}"
+            raise type(exc)(msg) from exc
         # Navigation events come from the engine, not a snapshot taken when
         # goto's lifecycle wait finished: another navigation may follow it.
         # ⛔ `goto` answers with a Response CHANNEL or null, never with a URL.
@@ -1617,7 +2370,59 @@ class FrameDispatcher(Dispatcher):
         return {"value": "" if val is None else val}
 
     def op_content(self, params: Dict) -> Any:
-        val = self.injected.content(self.frame_id)
+        if params.get("includeShadow"):
+            if isinstance(self.injected, InjectedScript):
+                val = self.injected.evaluate(
+                    self.frame_id,
+                    """(() => {
+                      const escapeAttr = s => String(s).replace(/&/g, '&amp;').replace(/"/g, '&quot;');
+                      const escapeText = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+                      const VOID = new Set(['area','base','br','col','embed','hr','img','input','link','meta','param','source','track','wbr']);
+                      const RAW = new Set(['script','style','xmp','iframe','noembed','noframes','plaintext','noscript']);
+                      const ser = (node) => {
+                        if (node.nodeType === 10) {
+                          let d = '<!DOCTYPE ' + node.name;
+                          if (node.publicId) d += ' PUBLIC "' + node.publicId + '"';
+                          if (node.systemId) d += (node.publicId ? ' "' : ' SYSTEM "') + node.systemId + '"';
+                          return d + '>';
+                        }
+                        if (node.nodeType === 3) {
+                          const p = node.parentElement && node.parentElement.localName;
+                          return RAW.has(p) ? node.nodeValue : escapeText(node.nodeValue);
+                        }
+                        if (node.nodeType === 8) return '<!--' + node.nodeValue + '-->';
+                        if (node.nodeType === 1) {
+                          const tag = node.localName;
+                          let out = '<' + tag;
+                          for (const attr of node.attributes) {
+                            out += ' ' + attr.name + '="' + escapeAttr(attr.value) + '"';
+                          }
+                          out += '>';
+                          if (VOID.has(tag)) return out;
+                          const sr = node.shadowRoot;
+                          if (sr && sr.mode === 'open') {
+                            out += '<template shadowrootmode="open">';
+                            for (const c of sr.childNodes) out += ser(c);
+                            out += '</template>';
+                          }
+                          if (tag === 'template' && node.content) {
+                            for (const c of node.content.childNodes) out += ser(c);
+                          } else {
+                            for (const c of node.childNodes) out += ser(c);
+                          }
+                          return out + '</' + tag + '>';
+                        }
+                        let out = '';
+                        for (const c of node.childNodes) out += ser(c);
+                        return out;
+                      };
+                      return ser(document);
+                    })()""",
+                )
+            else:
+                val = self.injected.content(self.frame_id, include_shadow=True)
+        else:
+            val = self.injected.content(self.frame_id)
         return {"value": "" if val is None else val}
 
     def op_query_selector(self, params: Dict) -> Any:
@@ -1627,7 +2432,11 @@ class FrameDispatcher(Dispatcher):
         """`querySelector`, of the frame (`root` None: the document) or of an
         element handle (`root`: its objectId, so the match is looked for
         inside it, as stock's `FrameSelectors.query` with `scope`)."""
-        frame_id, selector = self._enter(params["selector"], root)
+        frame_id, selector = self._resolve_frame(
+            params["selector"], root=root, allow_missing=True
+        )
+        if frame_id is None:
+            return {"element": None}
         object_id = self._first(frame_id, selector, self._scope(frame_id, root),
                                 self._act_opts(params)["strict"])
         if not object_id:
@@ -1703,20 +2512,28 @@ class FrameDispatcher(Dispatcher):
         of values, which the core makes again in the frame's current world if
         the one it was aimed at has gone; this loop only waits for a match.
         """
-        frame_id, selector = self.enter_frames(params["selector"])
+        raw_selector = params["selector"]
         strict = self._act_opts(params)["strict"]
         deadline = Deadline(self._timeout(params))
 
-        def expired() -> TimeoutError:
+        def expired(sel_label: str) -> TimeoutError:
             return TimeoutError(
-                "Timeout %dms exceeded waiting for %r to match an element"
-                % (round(deadline.seconds * 1000), selector))
+                "Timeout %dms exceeded. Waiting for %r to match an element"
+                % (round((deadline.seconds or 0) * 1000), sel_label))
 
         while True:
+            frame_id, selector = self._resolve_frame(
+                raw_selector, deadline=deadline
+            )
             try:
                 found, value = self.injected.read_match(
                     frame_id, selector, what, *args, strict=strict,
                     timeout=deadline.left())
+            except FrameDetached:
+                if deadline.passed() or not self._has_frame_control(raw_selector):
+                    raise
+                time.sleep(deadline.slice(0.05))
+                continue
             except juggler.ReplyTimeout as exc:
                 # The probe's bound is what was left of the caller's time, so
                 # its running out IS the caller's time running out: this
@@ -1724,12 +2541,12 @@ class FrameDispatcher(Dispatcher):
                 # again: on Windows a wait can end before it says so. With no
                 # limit the probe had no bound, and this is something else.
                 if deadline.seconds is not None:
-                    raise expired() from exc
+                    raise expired(selector) from exc
                 raise
             if found:
                 return {"value": value}
             if deadline.passed():
-                raise expired()
+                raise expired(selector)
             time.sleep(deadline.slice(0.05))
 
     def op_text_content(self, params: Dict) -> Any:
@@ -1754,7 +2571,13 @@ class FrameDispatcher(Dispatcher):
         """`is_visible` / `is_hidden` answer NOW, as in Playwright: they do not
         wait, and an element that is not there is not visible, and is hidden.
         Until 0.34.1 a missing element raised "no element matches"."""
-        frame_id, selector = self.enter_frames(params["selector"])
+        frame_id, selector = self._resolve_frame(
+            params["selector"], allow_missing=True
+        )
+        if frame_id is None:
+            return {"value": state == "hidden"}
+        if frame_id != self.frame_id and not self._is_frame_visible(frame_id):
+            return {"value": state == "hidden"}
         found, value = self.injected.read_match(
             frame_id, selector, "state", state,
             strict=self._act_opts(params)["strict"])
@@ -1819,6 +2642,360 @@ class FrameDispatcher(Dispatcher):
     # ── acting ──────────────────────────────────────────────────────────────
     # ⛔ frame-crossing selectors
     ENTER_FRAME = " >> internal:control=enter-frame >> "
+    ANY_FRAME = "internal:control=any-frame"
+
+    @staticmethod
+    def _has_frame_control(selector: str) -> bool:
+        return (
+            "internal:control=enter-frame" in selector
+            or "internal:control=any-frame" in selector
+        )
+
+    def _as_locator_safe(self, selector: str, *, lang: Optional[str] = None) -> str:
+        try:
+            res = self.injected.call(
+                self.frame_id,
+                "(injected, sel, lang) => injected.utils.asLocator(lang || injected._sdkLanguage, sel)",
+                selector,
+                lang,
+            )
+            if isinstance(res, str) and res:
+                return res
+        except Exception:
+            pass
+        return selector
+
+    def _is_frame_visible(self, frame_id: str) -> bool:
+        """True when `frame_id` and every ancestor `<iframe>` owner up to the
+        main frame is visible."""
+        page = getattr(self, "page", None)
+        if page is None or not hasattr(page, "frame_for"):
+            return True
+        try:
+            cur = page.frame_for(frame_id)
+        except Exception:
+            return True
+        while cur is not None and getattr(cur, "parent_frame", None) is not None:
+            parent = cur.parent_frame
+            owner = None
+            try:
+                owner = self.injected.adopt(cur.frame_id, into=parent.frame_id)
+                if not owner:
+                    return False
+                if not self.injected.element_state(parent.frame_id, owner, "visible"):
+                    return False
+            except Exception:
+                return False
+            finally:
+                if owner:
+                    try:
+                        self.injected.dispose(parent.frame_id, owner)
+                    except Exception:
+                        pass
+            cur = parent
+        return True
+
+    def _attached_descendant_frames(
+        self, root_frame: "FrameDispatcher"
+    ) -> List["FrameDispatcher"]:
+        """Return `[root_frame]` followed by all attached, non-disposed
+        descendant frames in tree order."""
+        page = getattr(root_frame, "page", None)
+        if page is None:
+            return [root_frame]
+        lifecycle = getattr(page, "lifecycle", None)
+        children_by_parent: Dict[str, List[str]] = {}
+        known_frames = getattr(lifecycle, "_frames", None)
+        if isinstance(known_frames, dict):
+            for fid, lf in list(known_frames.items()):
+                if getattr(lf, "detached", False):
+                    continue
+                pid = getattr(lf, "parent", None)
+                if pid:
+                    children_by_parent.setdefault(pid, []).append(fid)
+        with getattr(page, "_frames_lock", contextlib.nullcontext()):
+            for fid, fd in list(getattr(page, "_frames", {}).items()):
+                if getattr(fd, "detached", False) or getattr(fd, "disposed", False):
+                    continue
+                pf = getattr(fd, "parent_frame", None)
+                if pf is not None:
+                    lst = children_by_parent.setdefault(pf.frame_id, [])
+                    if fid not in lst:
+                        lst.append(fid)
+        out: List["FrameDispatcher"] = []
+        seen: set = set()
+        stack: List["FrameDispatcher"] = [root_frame]
+        while stack:
+            cur = stack.pop(0)
+            if cur.frame_id in seen or getattr(cur, "detached", False) or getattr(cur, "disposed", False):
+                continue
+            seen.add(cur.frame_id)
+            out.append(cur)
+            for child_fid in children_by_parent.get(cur.frame_id, ()):
+                if child_fid in seen:
+                    continue
+                try:
+                    child_disp = page.frame_for(child_fid)
+                except Exception:
+                    continue
+                if not getattr(child_disp, "detached", False) and not getattr(child_disp, "disposed", False):
+                    stack.append(child_disp)
+        return out
+
+    def _child_frames_inside_element(
+        self, frame: "FrameDispatcher", scope_oid: str
+    ) -> List["FrameDispatcher"]:
+        """Return all attached descendant frames whose `<iframe>` sits inside
+        (or is) `scope_oid` in `frame`."""
+        page = getattr(frame, "page", None)
+        if page is None:
+            return []
+        arr = None
+        iframe_oids: List[str] = []
+        try:
+            arr = frame.injected.call(
+                frame.frame_id, _CHILD_IFRAMES_IN, {"objectId": scope_oid},
+                by_value=False,
+            )
+            if arr:
+                places = frame.injected.properties(
+                    frame.injected.context_id(frame.frame_id), arr
+                )
+                indexed = sorted(
+                    (int(p["name"]), p["value"].get("objectId"))
+                    for p in places
+                    if p["name"].isdigit() and isinstance(p.get("value"), dict)
+                )
+                iframe_oids = [oid for _, oid in indexed if oid]
+        except Exception:
+            return []
+        finally:
+            if arr:
+                try:
+                    frame.injected.dispose(frame.frame_id, arr)
+                except Exception:
+                    pass
+        result: List["FrameDispatcher"] = []
+        seen_fids: set = set()
+        try:
+            for oid in iframe_oids:
+                try:
+                    described = page.send(
+                        "Page.describeNode",
+                        {"frameId": frame.frame_id, "objectId": oid},
+                    ) or {}
+                except Exception:
+                    continue
+                inner = described.get("contentFrameId")
+                if not inner or inner in seen_fids:
+                    continue
+                try:
+                    child = page.frame_for(inner)
+                except Exception:
+                    continue
+                for desc in self._attached_descendant_frames(child):
+                    if desc.frame_id not in seen_fids:
+                        seen_fids.add(desc.frame_id)
+                        result.append(desc)
+        finally:
+            for oid in iframe_oids:
+                try:
+                    frame.injected.dispose(frame.frame_id, oid)
+                except Exception:
+                    pass
+        return result
+
+    def _probe_steps(
+        self,
+        frame: "FrameDispatcher",
+        steps: List[Tuple[str, str]],
+        root: Optional[str],
+        raw_selector: str,
+        prefix_heads: List[str],
+    ) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+        """Single non-blocking probe of parsed frame-control `steps`."""
+        kind, head = steps[0]
+        rest = steps[1:]
+        if kind == "tail":
+            return frame.frame_id, head, None
+
+        if kind == "enter-frame":
+            next_prefix = prefix_heads + ([head] if head else [])
+            try:
+                owner = frame._first(frame.frame_id, head, root, strict=True)
+            except (ContextDestroyed, FrameDetached):
+                return None, None, self._as_locator_safe(" >> ".join(next_prefix)) + ".content_frame"
+            if not owner:
+                return None, None, self._as_locator_safe(" >> ".join(next_prefix)) + ".content_frame"
+            try:
+                described = frame.page.send(
+                    "Page.describeNode",
+                    {"frameId": frame.frame_id, "objectId": owner},
+                ) or {}
+                inner = described.get("contentFrameId")
+                if not inner:
+                    try:
+                        preview = frame.injected.call(
+                            frame.frame_id,
+                            "(injected, el) => injected.previewNode(el)",
+                            {"objectId": owner},
+                        ) or head
+                    except Exception:
+                        preview = head
+                    raise ProtocolException(
+                        f"<iframe> was expected, got {preview}"
+                    )
+            finally:
+                try:
+                    frame.page.injected.dispose(frame.frame_id, owner)
+                except Exception:
+                    pass
+            next_frame = frame.page.frame_for(inner)
+            return self._probe_steps(next_frame, rest, None, raw_selector, next_prefix)
+
+        # kind == "any-frame"
+        candidates: List[Tuple["FrameDispatcher", List[Tuple[str, str]], Optional[str]]] = []
+        if not head and root is None:
+            for cand in self._attached_descendant_frames(frame):
+                candidates.append((cand, rest, None))
+        else:
+            scope_oids: List[str] = []
+            owned_scope = False
+            try:
+                if head:
+                    scope_oids = frame._all(frame.frame_id, head, root)
+                    owned_scope = True
+                elif root is not None:
+                    scope_oids = [root]
+            except (ContextDestroyed, FrameDetached):
+                return None, None, self._as_locator_safe(raw_selector)
+            try:
+                if scope_oids:
+                    if head:
+                        first_kind, first_expr = rest[0]
+                        scoped_first = (
+                            first_kind,
+                            f"{head} >> {first_expr}" if first_expr else head,
+                        )
+                        candidates.append((frame, [scoped_first] + rest[1:], root))
+                    else:
+                        candidates.append((frame, rest, root))
+                    seen_child: set = {frame.frame_id}
+                    for soid in scope_oids:
+                        for child_fr in self._child_frames_inside_element(frame, soid):
+                            if child_fr.frame_id not in seen_child:
+                                seen_child.add(child_fr.frame_id)
+                                candidates.append((child_fr, rest, None))
+            finally:
+                if owned_scope:
+                    for soid in scope_oids:
+                        try:
+                            frame.injected.dispose(frame.frame_id, soid)
+                        except Exception:
+                            pass
+
+        matched: List[Tuple[str, str]] = []
+        seen_match_fids: set = set()
+        for cand_frame, cand_steps, cand_root in candidates:
+            try:
+                res_fid, res_tail, _ = self._probe_steps(
+                    cand_frame, cand_steps, cand_root, raw_selector, prefix_heads
+                )
+            except ProtocolException:
+                raise
+            except (ContextDestroyed, FrameDetached, EvaluationError, juggler.ProtocolError):
+                continue
+            if res_fid is None or res_tail is None:
+                continue
+            if res_fid in seen_match_fids:
+                continue
+            try:
+                eff_root = cand_root if res_fid == cand_frame.frame_id else None
+                cnt = self.injected.call(
+                    res_fid,
+                    _COUNT_MATCHES_IN,
+                    {"objectId": eff_root} if eff_root else None,
+                    res_tail,
+                    timeout=2.0,
+                ) or 0
+            except (
+                ContextDestroyed,
+                FrameDetached,
+                juggler.ReplyTimeout,
+                juggler.ProtocolError,
+                EvaluationError,
+            ):
+                continue
+            if cnt > 0:
+                seen_match_fids.add(res_fid)
+                matched.append((res_fid, res_tail))
+                if len(matched) > 1:
+                    loc_str = self._as_locator_safe(raw_selector)
+                    raise ProtocolException(
+                        f"frameLocator() matched elements in multiple frames\n"
+                        f"Call log:\n  - waiting for {loc_str}"
+                    )
+        if len(matched) == 1:
+            return matched[0][0], matched[0][1], None
+        return None, None, self._as_locator_safe(raw_selector)
+
+    def _resolve_frame(
+        self,
+        selector: str,
+        *,
+        root: Optional[str] = None,
+        deadline: Optional[Deadline] = None,
+        allow_missing: bool = False,
+    ) -> Tuple[Optional[str], str]:
+        """Resolve a selector that may contain `enter-frame`, `any-frame`, or
+        cross-frame `aria-ref=f<N>e<M>` into `(frame_id, tail)`."""
+        if "enter_frames" in self.__dict__:
+            if root is None:
+                return self.enter_frames(selector)
+            return self.enter_frames(selector, root=root)
+        return self._resolve_frame_impl(
+            selector, root=root, deadline=deadline, allow_missing=allow_missing
+        )
+
+    def _resolve_frame_impl(
+        self,
+        selector: str,
+        *,
+        root: Optional[str] = None,
+        deadline: Optional[Deadline] = None,
+        allow_missing: bool = False,
+    ) -> Tuple[Optional[str], str]:
+        start_frame: "FrameDispatcher" = self
+        m_ref = _ARIA_REF_FRAME_RE.match(selector)
+        if m_ref is not None:
+            page_obj = getattr(self, "page", None)
+            by_seq = getattr(page_obj, "frame_by_seq", None)
+            target = by_seq(int(m_ref.group(1))) if callable(by_seq) else None
+            if target is not None:
+                start_frame = target
+        steps = _split_frame_selector(selector, as_locator=self._as_locator_safe)
+        if len(steps) == 1:
+            return start_frame.frame_id, steps[0][1]
+
+        while True:
+            fid, tail, waiting_label = self._probe_steps(
+                start_frame, steps, root, selector, []
+            )
+            if fid is not None and tail is not None:
+                return fid, tail
+            if allow_missing:
+                return None, selector
+            if deadline is None:
+                raise ProtocolException(
+                    f"the frame owner matched nothing while waiting for {waiting_label}"
+                )
+            if deadline.passed():
+                ms = round((deadline.seconds or 0) * 1000)
+                raise TimeoutError(
+                    f"Timeout {ms}ms exceeded.\n"
+                    f"Call log:\n  - waiting for {waiting_label}"
+                )
+            time.sleep(deadline.slice(0.05))
 
     def enter_frames(self, selector: str, root: Optional[str] = None):
         """`(frame_id, tail)` for a selector that crosses into an iframe.
@@ -1826,46 +3003,13 @@ class FrameDispatcher(Dispatcher):
         `root` is the element an element handle looks inside: the owner of the
         FIRST frame is looked for in it, and nothing after (stock's
         `scope: i === 0 ? scope : undefined`).
-
-        ⛔ THE HOP IS SERVER-SIDE, and that is not an implementation detail:
-        the injected script lives in ONE document and cannot reach inside an
-        iframe's - that is the same-origin boundary, not a missing feature. So
-        `#outer >> internal:control=enter-frame >> #inner` is resolved here by
-        finding `#outer`, asking the engine which frame it CONTAINS, and
-        starting again in that frame.
-
-        ⛔ AND IT RECURSES, because frames nest. Handling one level looks
-        right on every page that has a single iframe and is wrong on the ones
-        that matter - the geometry test in this suite uses two.
-
-        The judge found this as three failures out of seven: they were the only
-        ones left after child frames started being announced, and they are all
-        the same missing hop.
         """
-        frame = self
-        while True:
-            head, _, tail = selector.partition(self.ENTER_FRAME)
-            if not tail:
-                return frame.frame_id, head
-            owner = frame._first(frame.frame_id, head, root)
-            root = None
-            if not owner:
-                raise ProtocolException(
-                    "the frame owner %r matched nothing, so there is nothing "
-                    "to enter" % head)
-            try:
-                described = frame.page.send(
-                    "Page.describeNode",
-                    {"frameId": frame.frame_id, "objectId": owner}) or {}
-            finally:
-                frame.page.injected.dispose(frame.frame_id, owner)
-            inner = described.get("contentFrameId")
-            if not inner:
-                raise ProtocolException(
-                    "%r is not a frame owner: it has no content frame to "
-                    "enter" % head)
-            frame = frame.page.frame_for(inner)
-            selector = tail
+        fid, tail = self._resolve_frame_impl(
+            selector, root=root, deadline=None, allow_missing=False
+        )
+        assert fid is not None
+        return fid, tail
+
 
     def _timeout(self, params: Dict) -> Optional[float]:
         return _caller_timeout(params)
@@ -1936,9 +3080,28 @@ class FrameDispatcher(Dispatcher):
         What they MEAN lives in `Actions._retry`, the only thing that knows
         what actionable is. This just carries them across the wire.
         """
-        return {"trial": bool(params.get("trial")),
-                "strict": bool(params.get("strict")),
-                "force": bool(params.get("force"))}
+        raw_strict = params.get("strict")
+        if raw_strict is None:
+            ctx_opts = getattr(
+                getattr(getattr(self, "page", None), "context", None),
+                "options",
+                None,
+            )
+            strict = (
+                bool(ctx_opts.get("strictSelectors"))
+                if isinstance(ctx_opts, dict)
+                else False
+            )
+        else:
+            strict = bool(raw_strict)
+        opts: Dict[str, Any] = {
+            "trial": bool(params.get("trial")),
+            "strict": strict,
+            "force": bool(params.get("force")),
+        }
+        if params.get("scroll") is not None:
+            opts["scroll"] = params["scroll"]
+        return opts
 
     def _position(self, params: Dict):
         """The caller's offset inside the element, or None.
@@ -1948,9 +3111,12 @@ class FrameDispatcher(Dispatcher):
         be written without it - which is how this option came to be dropped by
         all of them at once.
         """
-        position = params.get("position")
-        if isinstance(position, dict) and "x" in position and "y" in position:
-            return position
+        return self._point(params.get("position"))
+
+    @staticmethod
+    def _point(value: Any) -> Optional[Dict]:
+        if isinstance(value, dict) and "x" in value and "y" in value:
+            return value
         return None
 
     def _waiting_after(self, params: Dict, act: Callable[[], Any]) -> Any:
@@ -1975,6 +3141,10 @@ class FrameDispatcher(Dispatcher):
         since = lifecycle.mark(main)
         deadline = Deadline(self._timeout(params))
         result = act()
+        if getattr(self.page, "_announced_closed", False) or getattr(self.page, "disposed", False):
+            raise juggler.TargetClosedError(
+                "Target page, context or browser has been closed"
+            )
         lifecycle.wait_for_action_signals(main, since, deadline.left(floor=0.05))
         return result
 
@@ -2001,93 +3171,145 @@ class FrameDispatcher(Dispatcher):
                         trial=self._act_opts(params)["trial"], element=element)
 
     def op_click(self, params: Dict) -> Any:
-        frame_id, selector = self.enter_frames(params["selector"])
-        self._waiting_after(params, lambda: self._by_hand(
-            params, frame_id, selector,
-            lambda position, timeout: self.actions.click(
-                selector, timeout=timeout, frame_id=frame_id,
-                **self._act_opts(params), position=position,
-                **self._pointer(params))))
+        _run_in_frame(
+            self,
+            params,
+            lambda frame_id, selector, timeout_left: self._waiting_after(
+                params,
+                lambda: self._by_hand(
+                    params, frame_id, selector,
+                    lambda position, _t: self.actions.click(
+                        selector, timeout=timeout_left, frame_id=frame_id,
+                        **self._act_opts(params), position=position,
+                        **self._pointer(params))),
+            ),
+            needs_visible_frame=True,
+        )
         return None
 
     def op_dblclick(self, params: Dict) -> Any:
-        frame_id, selector = self.enter_frames(params["selector"])
         pointer = self._pointer(params)
         # dblclick sets its own clickCount; the caller's is not a second one.
         pointer.pop("clicks", None)
-        self._by_hand(params, frame_id, selector,
-                      lambda position, timeout: self.actions.dblclick(
-                          selector, timeout=timeout, frame_id=frame_id,
-                          **self._act_opts(params), position=position,
-                          **pointer))
+        _run_in_frame(
+            self,
+            params,
+            lambda frame_id, selector, timeout_left: self._by_hand(
+                params, frame_id, selector,
+                lambda position, _t: self.actions.dblclick(
+                    selector, timeout=timeout_left, frame_id=frame_id,
+                    **self._act_opts(params), position=position,
+                    **pointer)),
+            needs_visible_frame=True,
+        )
         return None
 
     def op_hover(self, params: Dict) -> Any:
-        frame_id, selector = self.enter_frames(params["selector"])
-        self._by_hand(params, frame_id, selector,
-                      lambda position, timeout: self.actions.hover(
-                          selector, timeout=timeout, frame_id=frame_id,
-                          **self._act_opts(params), position=position))
+        _run_in_frame(
+            self,
+            params,
+            lambda frame_id, selector, timeout_left: self._by_hand(
+                params, frame_id, selector,
+                lambda position, _t: self.actions.hover(
+                    selector, timeout=timeout_left, frame_id=frame_id,
+                    **self._act_opts(params), position=position)),
+            needs_visible_frame=True,
+        )
         return None
 
     def op_fill(self, params: Dict) -> Any:
-        frame_id, selector = self.enter_frames(params["selector"])
-        self.actions.fill(selector, params["value"],
-                               timeout=self._timeout(params), frame_id=frame_id,
-                               **self._act_opts(params))
+        _run_in_frame(
+            self,
+            params,
+            lambda frame_id, selector, timeout_left: self.actions.fill(
+                selector, params["value"],
+                timeout=timeout_left, frame_id=frame_id,
+                **self._act_opts(params)),
+            needs_visible_frame=True,
+        )
         return None
 
     def op_check(self, params: Dict) -> Any:
-        frame_id, selector = self.enter_frames(params["selector"])
-        self._by_hand(params, frame_id, selector,
-                      lambda position, timeout: self.actions.check(
-                          selector, timeout=timeout, frame_id=frame_id,
-                          **self._act_opts(params), position=position))
+        _run_in_frame(
+            self,
+            params,
+            lambda frame_id, selector, timeout_left: self._by_hand(
+                params, frame_id, selector,
+                lambda position, _t: self.actions.check(
+                    selector, timeout=timeout_left, frame_id=frame_id,
+                    **self._act_opts(params), position=position)),
+            needs_visible_frame=True,
+        )
         return None
 
     def op_uncheck(self, params: Dict) -> Any:
-        frame_id, selector = self.enter_frames(params["selector"])
-        self._by_hand(params, frame_id, selector,
-                      lambda position, timeout: self.actions.uncheck(
-                          selector, timeout=timeout, frame_id=frame_id,
-                          **self._act_opts(params), position=position))
+        _run_in_frame(
+            self,
+            params,
+            lambda frame_id, selector, timeout_left: self._by_hand(
+                params, frame_id, selector,
+                lambda position, _t: self.actions.uncheck(
+                    selector, timeout=timeout_left, frame_id=frame_id,
+                    **self._act_opts(params), position=position)),
+            needs_visible_frame=True,
+        )
         return None
 
     def op_focus(self, params: Dict) -> Any:
-        frame_id, selector = self.enter_frames(params["selector"])
-        self.actions.focus(selector,
-                                timeout=self._timeout(params), frame_id=frame_id,
-                                **self._act_opts(params))
+        _run_in_frame(
+            self,
+            params,
+            lambda frame_id, selector, timeout_left: self.actions.focus(
+                selector, timeout=timeout_left, frame_id=frame_id,
+                **self._act_opts(params)),
+        )
         return None
 
     def op_blur(self, params: Dict) -> Any:
-        frame_id, selector = self.enter_frames(params["selector"])
-        self.actions.blur(selector,
-                               timeout=self._timeout(params), frame_id=frame_id,
-                               **self._act_opts(params))
+        _run_in_frame(
+            self,
+            params,
+            lambda frame_id, selector, timeout_left: self.actions.blur(
+                selector, timeout=timeout_left, frame_id=frame_id,
+                **self._act_opts(params)),
+        )
         return None
 
     def op_select_text(self, params: Dict) -> Any:
-        frame_id, selector = self.enter_frames(params["selector"])
-        self.actions.select_text(selector,
-                                      timeout=self._timeout(params), frame_id=frame_id,
-                                      **self._act_opts(params))
+        _run_in_frame(
+            self,
+            params,
+            lambda frame_id, selector, timeout_left: self.actions.select_text(
+                selector, timeout=timeout_left, frame_id=frame_id,
+                **self._act_opts(params)),
+            needs_visible_frame=True,
+        )
         return None
 
     def op_press(self, params: Dict) -> Any:
-        frame_id, selector = self.enter_frames(params["selector"])
-        self._waiting_after(params, lambda: self.actions.press(
-            selector, params["key"], timeout=self._timeout(params),
-            frame_id=frame_id, dwell_ms=_key_delay(params),
-            **self._act_opts(params)))
+        _run_in_frame(
+            self,
+            params,
+            lambda frame_id, selector, timeout_left: self._waiting_after(
+                params,
+                lambda: self.actions.press(
+                    selector, params["key"], timeout=timeout_left,
+                    frame_id=frame_id, dwell_ms=_key_delay(params),
+                    **self._act_opts(params)),
+            ),
+        )
         return None
 
     def op_type(self, params: Dict) -> Any:
-        frame_id, selector = self.enter_frames(params["selector"])
-        self.actions.type_text(selector, params["text"],
-                                    timeout=self._timeout(params), frame_id=frame_id,
-                                    delay=_key_delay(params) or 0.0,
-                                    **self._act_opts(params))
+        _run_in_frame(
+            self,
+            params,
+            lambda frame_id, selector, timeout_left: self.actions.type_text(
+                selector, params["text"],
+                timeout=timeout_left, frame_id=frame_id,
+                delay=_key_delay(params) or 0.0,
+                **self._act_opts(params)),
+        )
         return None
 
     def op_select_option(self, params: Dict) -> Any:
@@ -2095,39 +3317,57 @@ class FrameDispatcher(Dispatcher):
         # `matches = true` and narrows only on valueOrLabel / value / label /
         # index, so a plain string matches everything and picks the FIRST
         # option. Measured: ["b"] answered ['a'].
-        frame_id, selector = self.enter_frames(params["selector"])
-        chosen = self.actions.select_option(
-            selector, params.get("options") or [], frame_id=frame_id,
-            timeout=self._timeout(params), **self._act_opts(params))
+        chosen = _run_in_frame(
+            self,
+            params,
+            lambda frame_id, selector, timeout_left: self.actions.select_option(
+                selector, params.get("options") or [], frame_id=frame_id,
+                timeout=timeout_left, **self._act_opts(params)),
+            needs_visible_frame=True,
+        )
         return {"values": chosen or []}
 
     def op_set_input_files(self, params: Dict) -> Any:
-        frame_id, selector = self.enter_frames(params["selector"])
-        self.actions.set_input_files(selector,
-                                     _upload_paths(self.server, params, self.page.context),
-                                     timeout=self._timeout(params),
-                                     frame_id=frame_id,
-                                     **self._act_opts(params))
+        paths = _upload_paths(self.server, params, self.page.context)
+        _run_in_frame(
+            self,
+            params,
+            lambda frame_id, selector, timeout_left: self.actions.set_input_files(
+                selector, paths, timeout=timeout_left,
+                frame_id=frame_id, **self._act_opts(params)),
+        )
         return None
 
     def op_tap(self, params: Dict) -> Any:
+        _refuse_tap_if_no_touch_hardware(
+            getattr(getattr(self.page, "context", None), "browser", None)
+        )
         # Stock's `Frame.tap` opens with this refusal (the handle's `tap` has none): without touch the page has no `ontouchstart` to hear it, so a tap that went on would answer success and do nothing.
         if not self.page.context.options.get("hasTouch"):
             raise ProtocolException(
                 "The page does not support tap. Use hasTouch context option to enable touch support.")
-        frame_id, selector = self.enter_frames(params["selector"])
-        self._by_hand(params, frame_id, selector,
-                      lambda position, timeout: self.actions.tap(
-                          selector, timeout=timeout, frame_id=frame_id,
-                          **self._act_opts(params), position=position))
+        _run_in_frame(
+            self,
+            params,
+            lambda frame_id, selector, timeout_left: self._by_hand(
+                params, frame_id, selector,
+                lambda position, _t: self.actions.tap(
+                    selector, timeout=timeout_left, frame_id=frame_id,
+                    **self._act_opts(params), position=position)),
+            needs_visible_frame=True,
+        )
         return None
 
     def op_dispatch_event(self, params: Dict) -> Any:
-        frame_id, selector = self.enter_frames(params["selector"])
-        self.actions.dispatch_event(
-            selector, params["type"], self._event_init(params),
-            timeout=self._timeout(params), frame_id=frame_id,
-            **self._act_opts(params))
+        init = self._event_init(params)
+        _run_in_frame(
+            self,
+            params,
+            lambda frame_id, selector, timeout_left: self.actions.dispatch_event(
+                selector, params["type"], init,
+                timeout=timeout_left, frame_id=frame_id,
+                **self._act_opts(params)),
+        )
         return None
 
     @staticmethod
@@ -2152,9 +3392,36 @@ class FrameDispatcher(Dispatcher):
         return _deserialize(params.get("eventInit")) or {}
 
     def op_drag_and_drop(self, params: Dict) -> Any:
-        self.actions.drag_and_drop(params["source"], params["target"],
-                                        timeout=self._timeout(params),
-                                        **self._act_opts(params))
+        timeout = self._timeout(params)
+        deadline = Deadline(timeout)
+        src_fid, src_sel = self._resolve_frame(params["source"], deadline=deadline)
+        dst_fid, dst_sel = self._resolve_frame(params["target"], deadline=deadline)
+        assert src_fid is not None and dst_fid is not None
+        source_position = self._point(params.get("sourcePosition"))
+        target_position = self._point(params.get("targetPosition"))
+        opts = self._act_opts(params)
+
+        def run(sp: Optional[Dict], tp: Optional[Dict], to: Optional[float]) -> Any:
+            return self.actions.drag_and_drop(
+                src_sel,
+                dst_sel,
+                timeout=to,
+                source_frame_id=src_fid,
+                target_frame_id=dst_fid,
+                source_position=sp,
+                target_position=tp,
+                **opts,
+            )
+
+        hand = self.page.pointer
+        if hand is not None and hand.active and not opts["trial"]:
+            hand.drag(
+                src_fid, src_sel, source_position,
+                dst_fid, dst_sel, target_position,
+                timeout, run,
+            )
+        else:
+            run(source_position, target_position, timeout)
         return None
 
     def op_set_content(self, params: Dict) -> Any:
@@ -2166,16 +3433,91 @@ class FrameDispatcher(Dispatcher):
         the same defect the fork already fixed inside the driver. The caller's
         world has the page's principal.
         """
-        self.injected.evaluate_in_caller(
-            self.frame_id,
-            "(() => { document.open(); document.write(%s); document.close(); })()"
-            % _js_string(params["html"]), by_value=True)
-        # ⛔ The load states of the OLD document do not count for the new one,
-        # and `document.open()` starts a new one without a navigation event to
-        # reset them. Waiting here would wait on states that are already set.
-        self.lifecycle.wait_for_state(
-            self.frame_id, params.get("waitUntil") or "load",
-            timeout=self._timeout(params))
+        wait_until = params.get("waitUntil") or "load"
+        if wait_until not in _PLAYWRIGHT_LOAD_STATES:
+            raise ProtocolException(
+                "waitUntil: expected one of (load|domcontentloaded|networkidle|commit), got %r"
+                % (wait_until,)
+            )
+        deadline = Deadline(self._timeout(params))
+        for state in ("domcontentloaded", "load", "networkidle"):
+            if state in self.told_states:
+                self.emit("loadstate", {"remove": state})
+        self.lifecycle.begin_content(self.frame_id)
+        script = (
+            "(async () => {"
+            "  const html = %s;"
+            "  const waitUntil = %s;"
+            "  const add = EventTarget.prototype.addEventListener;"
+            "  const rem = EventTarget.prototype.removeEventListener;"
+            "  document.open();"
+            "  let dcl = false;"
+            "  let loaded = false;"
+            "  let resolveDcl;"
+            "  let resolveLoad;"
+            "  const dclPromise = new Promise(r => { resolveDcl = r; });"
+            "  const loadPromise = new Promise(r => { resolveLoad = r; });"
+            "  const onDcl = () => { if (!dcl) { dcl = true; resolveDcl(); } };"
+            "  const onLoad = () => { onDcl(); if (!loaded) { loaded = true; resolveLoad(); } };"
+            "  add.call(document, 'DOMContentLoaded', onDcl, { once: true });"
+            "  add.call(window, 'load', onLoad, { once: true });"
+            "  document.write(html);"
+            "  document.close();"
+            "  if (!dcl && document.readyState === 'complete') { onDcl(); }"
+            "  if (waitUntil === 'domcontentloaded') {"
+            "    if (!dcl) { await dclPromise; }"
+            "    if (!loaded) { rem.call(window, 'load', onLoad); }"
+            "  } else if (waitUntil === 'load' || waitUntil === 'networkidle') {"
+            "    if (!loaded) { await loadPromise; }"
+            "  } else {"
+            "    if (!dcl) { rem.call(document, 'DOMContentLoaded', onDcl); }"
+            "    if (!loaded) { rem.call(window, 'load', onLoad); }"
+            "  }"
+            "  return { dcl, loaded };"
+            "})()"
+            % (_js_string(params["html"]), _js_string(wait_until))
+        )
+        try:
+            outcome = self.injected.evaluate_in_caller(
+                self.frame_id,
+                script,
+                by_value=True,
+                timeout=deadline.left(),
+            )
+        except juggler.ReplyTimeout as exc:
+            if deadline.seconds is not None:
+                raise TimeoutError(
+                    "Timeout %dms exceeded. Waiting for set_content(%s)"
+                    % (round(deadline.seconds * 1000), wait_until)
+                ) from exc
+            raise
+        reached = ["commit"]
+        if isinstance(outcome, dict):
+            if outcome.get("dcl") or outcome.get("loaded"):
+                reached.append("domcontentloaded")
+            if outcome.get("loaded"):
+                reached.append("load")
+        elif wait_until in ("load", "networkidle"):
+            reached.extend(("domcontentloaded", "load"))
+        elif wait_until == "domcontentloaded":
+            reached.append("domcontentloaded")
+        self.lifecycle.finish_content(self.frame_id, reached)
+        for state in reached:
+            self.emit("loadstate", {"add": state})
+        if wait_until == "networkidle":
+            try:
+                self.lifecycle.wait_for_state(
+                    self.frame_id,
+                    "networkidle",
+                    timeout=deadline.left(floor=0.05),
+                )
+            except (TimeoutError, juggler.ReplyTimeout) as exc:
+                if deadline.seconds is not None:
+                    raise TimeoutError(
+                        "Timeout %dms exceeded. Waiting for set_content(%s)"
+                        % (round(deadline.seconds * 1000), wait_until)
+                    ) from exc
+                raise
         return None
 
     def op_wait_for_timeout(self, params: Dict) -> Any:
@@ -2194,26 +3536,113 @@ class FrameDispatcher(Dispatcher):
         # vendored upstream Playwright and its line is correct; patching it
         # there would leave this defect in the code this project owns, and the
         # next re-vendor would silently undo the repair.
-        time.sleep((params.get("waitTimeout") or 0) / 1000.0)
-        return None
+        total_s = (params.get("waitTimeout") or 0) / 1000.0
+        if total_s <= 0:
+            return None
+        deadline = time.monotonic() + total_s
+        page = getattr(self, "page", None)
+        lifecycle = getattr(page, "lifecycle", None)
+        shutdown_ev = getattr(getattr(self, "server", None), "_shutdown_event", None)
+        while True:
+            if (
+                self.disposed
+                or self.detached
+                or getattr(page, "disposed", False)
+                or getattr(page, "_announced_closed", False)
+                or getattr(lifecycle, "_gone", False)
+                or (shutdown_ev is not None and shutdown_ev.is_set())
+            ):
+                raise juggler.TargetClosedError(
+                    "Target page, context or browser has been closed"
+                )
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return None
+            step = min(0.2, left)
+            if shutdown_ev is not None:
+                shutdown_ev.wait(step)
+            else:
+                time.sleep(step)
 
     def op_wait_for_load_state(self, params: Dict) -> Any:
-        self.lifecycle.wait_for_state(
-            self.frame_id, params.get("state") or "load",
-            timeout=self._timeout(params))
+        timeout_s = self._timeout(params)
+        try:
+            self.lifecycle.wait_for_state(
+                self.frame_id, params.get("state") or "load",
+                timeout=timeout_s)
+        except (TimeoutError, juggler.ReplyTimeout) as exc:
+            raise _prefix_timeout(exc, timeout_s) from exc
         return None
 
     def op_wait_for_selector(self, params: Dict) -> Any:
-        frame_id, selector = self.enter_frames(params["selector"])
+        raw_selector = params["selector"]
         state = params.get("state") or "visible"
-        object_id = self.actions.wait_for_selector(
-            selector, state=state, timeout=self._timeout(params),
-            frame_id=frame_id, strict=self._act_opts(params)["strict"])
-        if object_id is None:
-            return {"element": None}
-        handle = ElementHandleDispatcher(
-            self.server, self.page.frame_for(frame_id), object_id)
-        return {"element": handle.channel}
+        timeout_s = self._timeout(params)
+        strict = self._act_opts(params)["strict"]
+        if "enter_frames" in self.__dict__:
+            frame_id, selector = self.enter_frames(raw_selector)
+            try:
+                object_id = self.actions.wait_for_selector(
+                    selector, state=state, timeout=timeout_s,
+                    frame_id=frame_id, strict=strict)
+            except (TimeoutError, juggler.ReplyTimeout) as exc:
+                raise _prefix_timeout(exc, timeout_s) from exc
+            if object_id is None:
+                return {"element": None}
+            handle = ElementHandleDispatcher(
+                self.server, self.page.frame_for(frame_id), object_id)
+            return {"element": handle.channel}
+
+        deadline = Deadline(timeout_s)
+        while True:
+            if state in ("hidden", "detached"):
+                frame_id, selector = self._resolve_frame_impl(
+                    raw_selector, deadline=deadline, allow_missing=True
+                )
+                if frame_id is None:
+                    return {"element": None}
+                if (
+                    state == "hidden"
+                    and frame_id != self.frame_id
+                    and not self._is_frame_visible(frame_id)
+                ):
+                    return {"element": None}
+            else:
+                frame_id, selector = self._resolve_frame_impl(
+                    raw_selector, deadline=deadline, allow_missing=False
+                )
+                assert frame_id is not None
+                if (
+                    state == "visible"
+                    and frame_id != self.frame_id
+                    and not self._is_frame_visible(frame_id)
+                ):
+                    if deadline.passed():
+                        ms = round((timeout_s or 0) * 1000)
+                        raise TimeoutError(
+                            f"Timeout {ms}ms exceeded.\n"
+                            f"Call log:\n  - element is inside a hidden frame, retrying"
+                        )
+                    time.sleep(deadline.slice(0.05))
+                    continue
+            try:
+                object_id = self.actions.wait_for_selector(
+                    selector, state=state, timeout=deadline.left(),
+                    frame_id=frame_id, strict=strict)
+            except FrameDetached:
+                if state in ("hidden", "detached"):
+                    return {"element": None}
+                if deadline.passed() or not self._has_frame_control(raw_selector):
+                    raise
+                time.sleep(deadline.slice(0.05))
+                continue
+            except (TimeoutError, juggler.ReplyTimeout) as exc:
+                raise _prefix_timeout(exc, timeout_s) from exc
+            if object_id is None:
+                return {"element": None}
+            handle = ElementHandleDispatcher(
+                self.server, self.page.frame_for(frame_id), object_id)
+            return {"element": handle.channel}
 
     def _call_on_elements(self, frame_id: str, elements: List[str],
                           params: Dict, *, as_array: bool = False,
@@ -2242,17 +3671,23 @@ class FrameDispatcher(Dispatcher):
         adopted: List[str] = []
         array: Optional[str] = None
         try:
-            for element in elements:
-                copy = self.injected.node_to_caller(frame_id, element)
-                if not copy:
+            if as_array and isinstance(self.injected, InjectedScript):
+                array = self.injected.adopt_array_to_caller(frame_id, elements)
+                if array is None:
                     raise ProtocolException(_NOT_ATTACHED)
-                adopted.append(copy)
-            receivers = adopted
-            if as_array:
-                array = self.injected.call_raw(
-                    context, _ARRAY, [{"objectId": a} for a in adopted],
-                    by_value=False)["objectId"]
                 receivers = [array]
+            else:
+                for element in elements:
+                    copy = self.injected.node_to_caller(frame_id, element)
+                    if not copy:
+                        raise ProtocolException(_NOT_ATTACHED)
+                    adopted.append(copy)
+                receivers = adopted
+                if as_array:
+                    array = self.injected.call_raw(
+                        context, _ARRAY, [{"objectId": a} for a in adopted],
+                        by_value=False)["objectId"]
+                    receivers = [array]
             remote = _run_callers_code(
                 self.injected, frame_id, params, receivers, by_value=by_value,
                 objects=_object_lookup(self))
@@ -2327,58 +3762,106 @@ class FrameDispatcher(Dispatcher):
                 ) from exc
             if interval_s < 0:
                 raise ProtocolException(
-                    f"pollingInterval must be non-negative, got {polling_ms!r}"
+                    f"Cannot poll with non-positive interval: {polling_ms!r}"
                 )
         else:
             interval_s = 0.05
 
-        predicate = _Predicate(self.injected, self.frame_id, params,
-                               objects=_object_lookup(self))
+        raw_selector = params.get("selector")
+        strict = (
+            True
+            if "strict" not in params or params["strict"] is None
+            else self._act_opts(params)["strict"]
+        )
+        predicate: Optional[_Predicate] = None
+        predicate_fid: Optional[str] = None
+        if not raw_selector:
+            predicate = _Predicate(self.injected, self.frame_id, params,
+                                   objects=_object_lookup(self))
+            predicate_fid = self.frame_id
         first = True
+        def _timeout_err() -> TimeoutError:
+            ms = round((timeout_s or 0) * 1000)
+            return TimeoutError(
+                "Timeout %dms exceeded. the expression never became truthy in %.0fs: %s"
+                % (ms, timeout_s or 0, expression[:120])
+            )
+
+        def _release_pred() -> None:
+            if predicate is not None:
+                predicate.release()
+
         while True:
             if not first and deadline.passed():
-                predicate.release()
-                raise TimeoutError(
-                    "the expression never became truthy in %.0fs: %s"
-                    % (timeout_s, expression[:120]))
+                _release_pred()
+                raise _timeout_err()
             first = False
-            # ⛔ A NAVIGATION DOES NOT END THE POLL. Each turn is one command
-            # (the caller's code is never sent twice, [B285]), and a world that
-            # went under it means the next turn evaluates the script in the new
-            # document, as Playwright's polling survives a navigation.
-            # ⛔ TRUTHY AS JAVASCRIPT JUDGES IT, from ONE run by reference
-            # (`_Predicate.turn`, [B323]). This used to run the predicate by value
-            # and let Python judge the serialized result, so a predicate that
-            # returns a node - `() => document.querySelector('#x')`, the most
-            # common wait there is - never ended: a node serializes to nothing
-            # truthy. A truthy value now IS the handle, and the caller's code
-            # no longer runs a second time to get one.
-            try:
-                remote = predicate.turn()
-            except ContextDestroyed:
+            target_fid = self.frame_id
+            if raw_selector:
                 remote = None
+                adopted: Optional[str] = None
+                adopted_ctx: Optional[str] = None
+                try:
+                    resolved_fid, sel = self._resolve_frame(
+                        raw_selector, allow_missing=True
+                    )
+                    if resolved_fid is not None:
+                        target_fid = resolved_fid
+                        el_oid = self._first(target_fid, sel, strict=strict)
+                        if el_oid:
+                            try:
+                                adopted = self.injected.node_to_caller(
+                                    target_fid, el_oid
+                                )
+                            finally:
+                                self.injected.dispose(target_fid, el_oid)
+                            if adopted:
+                                adopted_ctx = self.injected.caller_context(target_fid)
+                                if predicate is None or predicate_fid != target_fid:
+                                    _release_pred()
+                                    predicate = _Predicate(
+                                        self.injected, target_fid, params,
+                                        objects=_object_lookup(self),
+                                    )
+                                    predicate_fid = target_fid
+                                remote = predicate.turn(receivers=(adopted,))
+                except (ContextDestroyed, FrameDetached):
+                    remote = None
+                finally:
+                    if adopted and adopted_ctx:
+                        try:
+                            self.injected.release(adopted_ctx, adopted)
+                        except Exception:
+                            pass
+            else:
+                assert predicate is not None
+                try:
+                    remote = predicate.turn()
+                except ContextDestroyed:
+                    remote = None
             if remote is not None:
-                predicate.release()
+                _release_pred()
                 # ⛔ A HANDLE, NEVER None. `_frame.py` wraps this reply in
                 # `from_channel(...)`, so answering None is not "no handle" -
                 # it is `AttributeError: 'NoneType' object has no attribute
                 # '_object'` raised inside the client on a call that had just
                 # succeeded. It stayed hidden while the poll timed out first.
-                return {"handle": self._handle_from_caller(remote).channel}
+                target_frame = (
+                    self.page.frame_for(target_fid)
+                    if target_fid != self.frame_id and hasattr(self.page, "frame_for")
+                    else self
+                )
+                return {"handle": target_frame._handle_from_caller(remote).channel}
             remaining = deadline.left()
             if remaining is not None and remaining <= 0:
-                predicate.release()
+                _release_pred()
                 # A TimeoutError, which the client receives as Playwright's,
                 # as upstream raises for this wait (until 0.34.0 a plain Error).
-                raise TimeoutError(
-                    "the expression never became truthy in %.0fs: %s"
-                    % (timeout_s, expression[:120]))
+                raise _timeout_err()
             if remaining is not None and interval_s > 0 and interval_s >= remaining:
                 time.sleep(remaining)
-                predicate.release()
-                raise TimeoutError(
-                    "the expression never became truthy in %.0fs: %s"
-                    % (timeout_s, expression[:120]))
+                _release_pred()
+                raise _timeout_err()
             step = interval_s if remaining is None else min(interval_s, remaining)
             if step > 0:
                 time.sleep(step)
@@ -2428,26 +3911,91 @@ class FrameDispatcher(Dispatcher):
         # [B341] a failed expect said what was expected and what was seen, and
         # nothing of the wait in between.
         call = current_call()
-        call.log("%s%s" % (call.title, " with timeout %sms" % _js_number(params["timeout"])
-                           if params.get("timeout") else ""))
+        locator_str: Optional[str] = None
         if selector:
-            call.log("waiting for " + self.injected.call(
-                self.frame_id,
-                "(injected, sel) => injected.utils.asLocator(injected._sdkLanguage, sel)",
-                selector))
-        while True:
             try:
+                locator_str = self.injected.call(
+                    self.frame_id,
+                    "(injected, sel) => injected.utils.asLocator(injected._sdkLanguage, sel)",
+                    selector)
+            except Exception:
+                locator_str = selector
+        head = f"{call.title} {locator_str}" if locator_str else call.title
+        timeout_suffix = (
+            " with timeout %sms" % _js_number(params["timeout"])
+            if params.get("timeout")
+            else ""
+        )
+        call.log("  - %s%s" % (head, timeout_suffix))
+        if locator_str:
+            call.log("  - waiting for " + locator_str)
+        while True:
+            page_obj = getattr(self, "page", None)
+            try:
+                if (
+                    getattr(self, "disposed", False)
+                    or getattr(self, "detached", False)
+                    or getattr(page_obj, "disposed", False)
+                    or getattr(page_obj, "_announced_closed", False)
+                ):
+                    raise juggler.TargetClosedError(
+                        "Target page, context or browser has been closed"
+                    )
                 reading = self._expect_probe(expression, selector, params)
             except ContextDestroyed:
                 # A navigation under the reading: the next turn asks the new
                 # document, as Playwright's polling survives one.
                 reading = None
             except EvaluationError as e:
-                message = str(e).split("\n", 1)[0]
-                if message.startswith("Error: "):
-                    message = message[len("Error: "):]
+                message = _strip_js_stack(str(e))
                 raise ExpectNotMet(message, {"customErrorMessage": message},
                                    call.lines)
+            except ProtocolException as e:
+                emsg = str(e)
+                if (
+                    "frameLocator() matched elements in multiple frames" in emsg
+                    or "<iframe> was expected" in emsg
+                ):
+                    raise ExpectNotMet(
+                        emsg, {"customErrorMessage": emsg}, call.lines
+                    ) from None
+                raise
+            except (juggler.TargetClosedError, FrameDetached) as closed:
+                if (
+                    isinstance(closed, FrameDetached)
+                    and selector
+                    and self._has_frame_control(selector)
+                    and not deadline.passed()
+                ):
+                    reading = None
+                    time.sleep(deadline.slice(0.05))
+                    continue
+                details = {}
+                if last is not None:
+                    received: Dict[str, Any] = {}
+                    if "received" in last:
+                        received["value"] = _serialize(last["received"])
+                    if last.get("ariaSnapshot") is not None:
+                        received["ariaSnapshot"] = last["ariaSnapshot"]
+                    if received:
+                        details["received"] = received
+                reason_fn = getattr(page_obj, "_effective_close_reason", None)
+                close_reason = reason_fn() if callable(reason_fn) else None
+                closed_msg = str(closed)
+                if "Page crashed" in closed_msg:
+                    custom = closed_msg
+                elif close_reason:
+                    custom = f"Target page, context or browser has been closed\n{close_reason}"
+                elif "Target page, context or browser has been closed" in closed_msg:
+                    custom = closed_msg
+                else:
+                    custom = (
+                        f"Target page, context or browser has been closed\n{closed_msg}"
+                        if closed_msg
+                        else "Target page, context or browser has been closed"
+                    )
+                details["customErrorMessage"] = custom
+                raise ExpectNotMet(custom, details, call.lines) from closed
             if reading is not None:
                 for line in (reading.get("log"), reading.get("unexpected")):
                     if line:
@@ -2477,7 +4025,8 @@ class FrameDispatcher(Dispatcher):
     #: What Playwright's server hands the injected `expect` of the caller's
     #: options. `expectedValue` is added parsed, as its dispatcher does.
     _EXPECT_OPTIONS = ("expression", "expressionArg", "expectedText",
-                       "expectedNumber", "useInnerText", "isNot", "selector")
+                       "expectedNumber", "useInnerText", "isNot", "selector",
+                       "pseudo")
 
     #: One reading, as `_expectInternal` makes it: every element the selector
     #: matches, refused when a single-element condition matches more than one,
@@ -2487,7 +4036,7 @@ class FrameDispatcher(Dispatcher):
     #: this world the same object is `wrappedJSObject`, the page's view of the
     #: node, and every other condition stays on the native one.
     _EXPECT = (
-        "async (injected, sel, options) => {"
+        "async (injected, sel, options, frameVisible = true) => {"
         "  let elements = [];"
         "  let log = '';"
         "  if (sel !== null) {"
@@ -2496,23 +4045,28 @@ class FrameDispatcher(Dispatcher):
         "    const isArray = options.expression === 'to.have.count'"
         "        || options.expression.endsWith('.array');"
         "    if (isArray)"
-        "      log = `  locator resolved to ${elements.length} element${elements.length === 1 ? '' : 's'}`;"
+        "      log = `    - locator resolved to ${elements.length} element${elements.length === 1 ? '' : 's'}`;"
         "    else if (elements.length > 1)"
         "      throw injected.strictModeViolationError(parsed, elements);"
         "    else if (elements.length)"
-        "      log = `  locator resolved to ${injected.previewNode(elements[0])}`;"
+        "      log = `    - locator resolved to ${injected.previewNode(elements[0])}`;"
         "  }"
         "  let element = elements[0];"
         "  if (options.expression === 'to.have.property' && element"
         "      && element.wrappedJSObject)"
         "    element = element.wrappedJSObject;"
-        "  const r = await injected.expect(element, options, elements);"
+        "  const r = frameVisible"
+        "      ? await injected.expect(element, options, elements)"
+        "      : await injected.expect(element, options, elements, false);"
         "  const out = { matches: !!r.matches,"
         "                missingReceived: !!r.missingReceived, log };"
         "  const value = r.received ? r.received.value : undefined;"
         "  if (!!r.matches === !!options.isNot && !r.missingReceived"
-        "      && !Array.isArray(value))"
-        "    out.unexpected = `  unexpected value \"${value}\"`;"
+        "      && !Array.isArray(value)) {"
+        "    const formatted = value && typeof value === 'object' && 'raw' in value"
+        "        ? value.raw : value;"
+        "    out.unexpected = `    - unexpected value \"${formatted}\"`;"
+        "  }"
         "  if (r.received) {"
         "    out.received = r.received.value === undefined ? null : r.received.value;"
         "    if (r.received.ariaSnapshot !== undefined)"
@@ -2555,7 +4109,7 @@ class FrameDispatcher(Dispatcher):
         "          && Number.isNaN(received) && Number.isNaN(expected));"
         "  const out = { matches: !!matches, missingReceived: false };"
         "  if (!!matches === !!options.isNot && !Array.isArray(received))"
-        "    out.unexpected = `  unexpected value \"${received}\"`;"
+        "    out.unexpected = `    - unexpected value \"${received}\"`;"
         "  if (received === undefined || received === null) {"
         "    out.received = null;"
         "  } else if (typeof received === 'boolean' || typeof received === 'string'"
@@ -2585,7 +4139,7 @@ class FrameDispatcher(Dispatcher):
         try:
             preview = self.injected.call(
                 frame_id,
-                "(injected, el) => `  locator resolved to ${injected.previewNode(el)}`",
+                "(injected, el) => `    - locator resolved to ${injected.previewNode(el)}`",
                 {"objectId": elem_oid},
             ) or ""
             caller_oid = self.injected.node_to_caller(frame_id, elem_oid)
@@ -2619,17 +4173,7 @@ class FrameDispatcher(Dispatcher):
     def _expect_probe(self, expression: str, selector: Optional[str],
                       params: Dict) -> Dict:
         """One reading of an expect condition, on the page as it is NOW:
-        `{matches, received?, ariaSnapshot?, missingReceived}`.
-
-        ⛔ `to.match.aria` IS REFUSED BY NAME: its template is YAML that
-        Playwright's server parses into a tree before the injected script sees
-        it, and this server has no parser for it. Saying so is the honest
-        answer; matching an unparsed string would be a verdict on nothing."""
-        if expression == "to.match.aria":
-            raise ProtocolException(
-                "expect('to.match.aria') is not implemented yet: the template is "
-                "YAML that Playwright's server parses, and this one has no parser "
-                "for it")
+        `{matches, received?, ariaSnapshot?, missingReceived}`."""
         if expression == "to.have.property" and self._structured(params.get("expectedValue")):
             # ⛔ A FALSE "DIFFERENT" IS WORSE THAN A REFUSAL. Upstream compares in
             # the page's own realm; here the page's value is read from the
@@ -2642,22 +4186,208 @@ class FrameDispatcher(Dispatcher):
                 "lives in another realm, and comparing it would always say it "
                 "differs. A primitive value is compared.")
         if selector:
-            frame_id, sel = self.enter_frames(selector)
+            frame_id, sel = self._resolve_frame(selector, allow_missing=True)
+            if frame_id is None:
+                is_not = bool(params.get("isNot"))
+                if expression == "to.have.count":
+                    expected_n = params.get("expectedNumber")
+                    matches = (expected_n == 0)
+                    out_missing: Dict[str, Any] = {
+                        "matches": matches,
+                        "missingReceived": False,
+                        "received": 0,
+                        "log": "    - locator resolved to 0 elements",
+                    }
+                    if matches == is_not:
+                        out_missing["unexpected"] = '    - unexpected value "0"'
+                    return out_missing
+                if expression in ("to.be.hidden", "to.be.detached") and not is_not:
+                    return {"matches": True, "missingReceived": True, "log": ""}
+                if expression in ("to.be.visible", "to.be.attached", "to.be.in.viewport") and is_not:
+                    return {"matches": False, "missingReceived": True, "log": ""}
+                return {"matches": is_not, "missingReceived": True, "log": ""}
         else:
             frame_id, sel = self.frame_id, None
         options = {k: params[k] for k in self._EXPECT_OPTIONS if k in params}
         if params.get("expectedValue") is not None:
             refuse_handles(params["expectedValue"], "expect's expectedValue",
                            "the utility world, through the core")
-            options["expectedValue"] = _deserialize(params["expectedValue"])
+            raw_expected = _deserialize(params["expectedValue"])
+            if expression == "to.match.aria":
+                try:
+                    options["expectedValue"] = parse_aria_snapshot(raw_expected)
+                except AriaSnapshotError as err:
+                    msg = str(err)
+                    raise ExpectNotMet(
+                        msg, {"customErrorMessage": msg}, current_call().lines
+                    ) from None
+            else:
+                options["expectedValue"] = raw_expected
+        elif expression == "to.match.aria":
+            msg = 'Aria snapshot must be a YAML sequence, elements starting with " -"'
+            raise ExpectNotMet(
+                msg, {"customErrorMessage": msg}, current_call().lines
+            )
         if (
             expression == "to.have.property"
             and sel is not None
             and self._browser_name() == "chromium"
         ):
             return self._expect_property_in_caller(frame_id, sel, options)
-        return self.injected.call(frame_id, self._EXPECT, sel, options) or {
+        frame_visible = (
+            True if frame_id == self.frame_id else self._is_frame_visible(frame_id)
+        )
+        if frame_visible:
+            return self.injected.call(frame_id, self._EXPECT, sel, options) or {
+                "matches": False, "missingReceived": True}
+        return self.injected.call(
+            frame_id, self._EXPECT, sel, options, frame_visible
+        ) or {
             "matches": False, "missingReceived": True}
+
+    _ARIA_SNAPSHOT_JSON = (
+        "(injected, sel, strict, opts, frameSeq) => {"
+        "  if (frameSeq) injected._frameSeq = frameSeq;"
+        "  let el = null;"
+        "  if (sel !== null) {"
+        "    el = injected.querySelector(injected.parseSelector(sel), document, strict);"
+        "  } else {"
+        "    el = document.querySelector('body,frameset,:root:not(html)')"
+        "         || document.body || document.documentElement;"
+        "  }"
+        "  if (!el) return { found: false };"
+        "  const r = injected.ariaSnapshotJSON(el, opts);"
+        "  return { found: true, json: r.json, iframeRefs: r.iframeRefs || [],"
+        "           iframeDepths: r.iframeDepths || {}, baseURI: r.baseURI || '' };"
+        "}"
+    )
+
+    def _aria_snapshot_json(
+        self,
+        selector: Optional[str],
+        opts: Dict[str, Any],
+        deadline: Deadline,
+        *,
+        strict: bool = True,
+    ) -> Optional[Dict[str, Any]]:
+        if selector:
+            target_frame_id, sel = self._resolve_frame(selector, deadline=deadline)
+            assert target_frame_id is not None
+        else:
+            target_frame_id, sel = self.frame_id, None
+        page_obj = getattr(self, "page", None)
+        target_frame = (
+            page_obj.frame_for(target_frame_id)
+            if page_obj is not None and hasattr(page_obj, "frame_for")
+            else self
+        )
+        frame_seq = getattr(target_frame, "_frame_seq", 0)
+        if selector is None and isinstance(self.injected, InjectedScript):
+            while True:
+                try:
+                    rs = self.injected.evaluate(
+                        target_frame_id,
+                        "document.readyState",
+                        timeout=deadline.left(),
+                    )
+                except Exception:
+                    break
+                if rs != "loading" or deadline.passed():
+                    break
+                time.sleep(deadline.slice(0.05))
+        res = None
+        while True:
+            try:
+                res = self.injected.call(
+                    target_frame_id,
+                    self._ARIA_SNAPSHOT_JSON,
+                    sel,
+                    bool(strict),
+                    opts,
+                    frame_seq,
+                    timeout=deadline.left(),
+                )
+            except juggler.ReplyTimeout as exc:
+                if deadline.seconds is not None:
+                    raise TimeoutError(
+                        "Timeout %dms exceeded. Waiting for aria_snapshot(%r)"
+                        % (round(deadline.seconds * 1000), sel or "body")
+                    ) from exc
+                raise
+            if res is None:
+                return None
+            if isinstance(res, dict) and res.get("found"):
+                break
+            if deadline.passed():
+                raise TimeoutError(
+                    "Timeout %dms exceeded. Waiting for aria_snapshot(%r)"
+                    % (round((deadline.seconds or 0) * 1000), sel or "body")
+                )
+            time.sleep(deadline.slice(0.05))
+
+        json_nodes = res.get("json") or []
+        iframe_refs = list(res.get("iframeRefs") or ())
+        iframe_depths = res.get("iframeDepths") or {}
+        rendered_refs = [ref for ref in iframe_refs if ref in iframe_depths]
+        if rendered_refs and page_obj is not None and hasattr(page_obj, "send"):
+            child_by_ref: Dict[str, Dict[str, Any]] = {}
+            parent_depth = opts.get("depth")
+            for ref in rendered_refs:
+                child_depth = (
+                    parent_depth - iframe_depths[ref] - 1
+                    if parent_depth is not None
+                    else None
+                )
+                child_opts = dict(opts)
+                if child_depth is not None:
+                    child_opts["depth"] = child_depth
+                owner = None
+                try:
+                    owner = self.injected.query_selector(
+                        target_frame_id, f"aria-ref={ref}"
+                    )
+                    if not owner:
+                        continue
+                    described = page_obj.send(
+                        "Page.describeNode",
+                        {"frameId": target_frame_id, "objectId": owner},
+                    ) or {}
+                    inner_fid = described.get("contentFrameId")
+                    if not inner_fid:
+                        continue
+                    child_frame = page_obj.frame_for(inner_fid)
+                    child_snap = child_frame._aria_snapshot_json(
+                        None, child_opts, deadline, strict=False
+                    )
+                    if child_snap is not None:
+                        child_by_ref[ref] = child_snap
+                except Exception:
+                    continue
+                finally:
+                    if owner:
+                        try:
+                            self.injected.dispose(target_frame_id, owner)
+                        except Exception:
+                            pass
+
+            def _merge(node: Any) -> None:
+                if not isinstance(node, dict):
+                    return
+                if node.get("role") == "iframe" and isinstance(node.get("ref"), str):
+                    child = child_by_ref.get(node["ref"])
+                    if child is not None:
+                        if opts.get("mode") == "ai":
+                            node["baseURI"] = child.get("baseURI") or ""
+                        if child.get("json"):
+                            node.pop("text", None)
+                            node["children"] = child["json"]
+                    return
+                for ch in node.get("children") or ():
+                    _merge(ch)
+
+            for root_node in json_nodes:
+                _merge(root_node)
+        return {"json": json_nodes, "baseURI": res.get("baseURI") or ""}
 
     def op_aria_snapshot(self, params: Dict) -> Any:
         """The accessibility tree, as the injected script builds it.
@@ -2669,14 +4399,20 @@ class FrameDispatcher(Dispatcher):
         the most expensive read in the API turned into the loudest one.
         """
         selector = params.get("selector")
-        if selector:
-            return {"snapshot": self._read(
-                params, "ariaSnapshot",
-                {"mode": params.get("mode") or "raw"})["value"] or ""}
-        return {"snapshot": self.injected.call(
-            self.frame_id,
-            "(injected, o) => injected.ariaSnapshot(document.documentElement, o)",
-            {"mode": params.get("mode") or "raw"}) or ""}
+        opts: Dict[str, Any] = {"mode": params.get("mode") or "default"}
+        for key in ("depth", "boxes", "doNotRenderActive"):
+            if params.get(key) is not None:
+                opts[key] = params[key]
+        deadline = Deadline(self._timeout(params))
+        strict = (
+            bool(selector)
+            if "strict" not in params or params["strict"] is None
+            else self._act_opts(params)["strict"]
+        )
+        snap = self._aria_snapshot_json(selector, opts, deadline, strict=strict)
+        if snap is None:
+            return {"snapshot": ""}
+        return {"snapshot": render_aria_snapshot_as_yaml(snap["json"])}
 
     def op_drop(self, params: Dict) -> Any:
         """⛔ REFUSED, and the reason is the protocol rather than the effort.
@@ -2720,9 +4456,61 @@ class FrameDispatcher(Dispatcher):
 
     def op_resolve_selector(self, params: Dict) -> Any:
         """The frame and selector a locator finally points at."""
-        frame_id, selector = self.enter_frames(params.get("selector") or "")
+        raw_selector = params.get("selector") or ""
+        m_ref = _ARIA_REF_FRAME_RE.match(raw_selector)
+        if m_ref is not None:
+            page_obj_ref = getattr(self, "page", None)
+            by_seq = getattr(page_obj_ref, "frame_by_seq", None)
+            if callable(by_seq) and by_seq(int(m_ref.group(1))) is None:
+                raise ProtocolException(f"No element matching {raw_selector}")
+        elif raw_selector.startswith("aria-ref=e"):
+            page_obj_ref = getattr(self, "page", None)
+            by_seq = getattr(page_obj_ref, "frame_by_seq", None)
+            if callable(by_seq) and by_seq(0) is None:
+                raise ProtocolException(f"No element matching {raw_selector}")
+        frame_id, selector = self.enter_frames(raw_selector)
+        page_obj = getattr(self, "page", None)
+        injected = getattr(page_obj, "injected", None)
+        if not isinstance(injected, InjectedScript):
+            return {"resolvedSelector": selector}
+        element = self._first(frame_id, selector, strict=True)
+        if not element:
+            raise ProtocolException(f"No element matching {raw_selector}")
+        try:
+            generated = injected.call(
+                frame_id,
+                "(injected, node) => injected.generateSelectorSimple(node)",
+                {"objectId": element},
+            )
+        finally:
+            injected.dispose(frame_id, element)
+        if not generated:
+            raise ProtocolException(f"Unable to generate locator for {raw_selector}")
+        parts = [generated]
+        cur = page_obj.frame_for(frame_id)
+        while cur is not None and cur.parent_frame is not None:
+            parent = cur.parent_frame
+            frame_el = injected.adopt(cur.frame_id, into=parent.frame_id)
+            if frame_el:
+                try:
+                    parent_gen = injected.call(
+                        parent.frame_id,
+                        "(injected, node) => injected.generateSelectorSimple(node)",
+                        {"objectId": frame_el},
+                    )
+                finally:
+                    injected.dispose(parent.frame_id, frame_el)
+                if not parent_gen or parent_gen == "error:notconnected":
+                    raise ProtocolException(
+                        f"Unable to generate locator for {raw_selector}"
+                    )
+                parts.append(parent_gen)
+            cur = parent
+        resolved = self.ENTER_FRAME.join(reversed(parts))
+        sdk_lang = params.get("sdkLanguage") or "python"
         return {
-            "resolvedSelector": selector,
+            "resolvedSelector": resolved,
+            "locatorCode": self._as_locator_safe(resolved, lang=sdk_lang),
         }
 
     def op_wait_for_element_state(self, params: Dict) -> Any:
@@ -2771,12 +4559,40 @@ class FrameDispatcher(Dispatcher):
             raise ProtocolException(
                 "add_%s_tag needs one of url, path or content" % tag)
 
+        script_type = params.get("type") if tag == "script" else None
+        if (
+            tag == "script"
+            and isinstance(script_type, str)
+            and script_type.strip().lower() == "importmap"
+        ):
+            raise ProtocolException(
+                'add_script_tag(type="importmap") is not supported: '
+                "import maps cannot be injected after document parsing"
+            )
+
+        browser = getattr(getattr(self.page, "context", None), "browser", None)
+        is_firefox = getattr(browser, "browser_name", "firefox") != "chromium"
+        if (
+            is_firefox
+            and callable(getattr(self.page, "send", None))
+            and not getattr(browser, "_legacy_add_tag", False)
+        ):
+            native = self._try_native_add_tag(
+                tag,
+                url=url,
+                content=content,
+                script_type=script_type,
+                browser=browser,
+            )
+            if native is not None:
+                return native
+
         if tag == "script":
             # `type` is the caller's: "module" makes the tag an ES module,
             # which a hardcoded text/javascript would quietly undo.
             build = ("const el = document.createElement('script');"
                      " el.type = %s;"
-                     % _js_string(params.get("type") or "text/javascript"))
+                     % _js_string(script_type or "text/javascript"))
             attribute = "src"
         else:
             build = ("const el = document.createElement('style');"
@@ -2816,6 +4632,78 @@ class FrameDispatcher(Dispatcher):
         handle = ElementHandleDispatcher(self.server, self, adopted)
         return {"element": handle.channel}
 
+    def _try_native_add_tag(
+        self,
+        tag: str,
+        *,
+        url: Optional[str],
+        content: Optional[str],
+        script_type: Optional[str],
+        browser: Any,
+    ) -> Optional[Dict[str, Any]]:
+        """Use native Juggler Page.addScriptTag / Page.addStyleTag when the engine provides it."""
+        utility_ctx: Optional[str] = None
+        ctx_fn = getattr(self.injected, "context_id", None)
+        if callable(ctx_fn):
+            try:
+                candidate = ctx_fn(self.frame_id)
+                if isinstance(candidate, str) and candidate:
+                    utility_ctx = candidate
+            except Exception:
+                utility_ctx = None
+
+        cmd = "Page.addScriptTag" if tag == "script" else "Page.addStyleTag"
+        cmd_params: Dict[str, Any] = {"frameId": self.frame_id}
+        if url is not None:
+            cmd_params["url"] = url
+        elif content is not None:
+            cmd_params["content"] = content
+        if tag == "script" and script_type:
+            cmd_params["type"] = script_type
+        if utility_ctx is not None:
+            cmd_params["executionContextId"] = utility_ctx
+
+        try:
+            result = self.page.send(cmd, cmd_params)
+        except juggler.ProtocolError as exc:
+            err_lower = str(exc).lower()
+            if any(
+                tok in err_lower
+                for tok in (
+                    "unknown command",
+                    "unknown method",
+                    "does not implement method",
+                    "is not supported",
+                    "is not a function",
+                )
+            ):
+                if browser is not None:
+                    browser._legacy_add_tag = True
+                return None
+            if "failed to load" in err_lower:
+                raise ProtocolException(
+                    "failed to load %s (%s)" % (url or tag, exc)
+                ) from exc
+            raise
+
+        if not isinstance(result, dict):
+            return None
+        object_id = result.get("objectId")
+        if not object_id and isinstance(result.get("remoteObject"), dict):
+            object_id = result["remoteObject"].get("objectId")
+        if not object_id:
+            raise ProtocolException(
+                "add_%s_tag appended the tag but could not hand it back" % tag
+            )
+        if utility_ctx is None:
+            object_id = self.injected.adopt(self.frame_id, object_id)
+            if not object_id:
+                raise ProtocolException(
+                    "add_%s_tag appended the tag but could not hand it back" % tag
+                )
+        handle = ElementHandleDispatcher(self.server, self, object_id)
+        return {"element": handle.channel}
+
     def op_add_script_tag(self, params: Dict) -> Any:
         return self._add_tag(params, "script")
 
@@ -2835,14 +4723,22 @@ class FrameDispatcher(Dispatcher):
 
     # ── selectors that answer many ──────────────────────────────────────────
     def op_query_count(self, params: Dict) -> Any:
-        frame_id, selector = self.enter_frames(params["selector"])
+        frame_id, selector = self._resolve_frame(
+            params["selector"], allow_missing=True
+        )
+        if frame_id is None:
+            return {"value": 0}
         return {"value": self.injected.count(frame_id, selector)}
 
     def op_query_selector_all(self, params: Dict) -> Any:
         return self._query_selector_all(params)
 
     def _query_selector_all(self, params: Dict, root: Optional[str] = None) -> Any:
-        frame_id, selector = self._enter(params["selector"], root)
+        frame_id, selector = self._resolve_frame(
+            params["selector"], root=root, allow_missing=True
+        )
+        if frame_id is None:
+            return {"elements": []}
         target = self.page.frame_for(frame_id)
         ids = self._all(frame_id, selector, self._scope(frame_id, root))
         handles = [ElementHandleDispatcher(self.server, target, oid)
@@ -2882,7 +4778,11 @@ class FrameDispatcher(Dispatcher):
         if what not in ("innerText", "textContent"):
             raise ProtocolException(
                 "readAll reads innerText or textContent, not %r" % what)
-        frame_id, selector = self.enter_frames(params["selector"])
+        frame_id, selector = self._resolve_frame(
+            params["selector"], allow_missing=True
+        )
+        if frame_id is None:
+            return {"value": []}
         raw = self.injected.read_all(frame_id, selector, what) or []
         return {"value": ["" if v is None else str(v) for v in raw]}
 
@@ -2894,7 +4794,12 @@ class FrameDispatcher(Dispatcher):
         frame that navigates under it is `ContextDestroyed`, as Playwright
         raises; sending it again ran it twice ([B285]). With `root` the
         matches are looked for inside that element."""
-        frame_id, selector = self._enter(params["selector"], root)
+        frame_id, selector = self._resolve_frame(
+            params["selector"], root=root, allow_missing=True
+        )
+        if frame_id is None:
+            return {"value": _serialize(self._call_on_elements(
+                self.frame_id, [], params, as_array=True))}
         ids = self._all(frame_id, selector, self._scope(frame_id, root))
         try:
             return {"value": _serialize(self._call_on_elements(
@@ -2995,6 +4900,299 @@ def _shared_details(details: Any) -> Any:
     return shared
 
 
+_READ_LOCAL_STORAGE_JS = (
+    "(() => {"
+    " const items = [];"
+    " try {"
+    "   const storage = window.localStorage;"
+    "   if (!storage) return items;"
+    "   for (let i = 0; i < storage.length; i++) {"
+    "     const key = storage.key(i);"
+    "     if (key !== null) {"
+    "       const val = storage.getItem(key);"
+    "       if (val !== null) items.push({ name: String(key), value: String(val) });"
+    "     }"
+    "   }"
+    " } catch (e) {"
+    "   return null;"
+    " }"
+    " return items;"
+    "})()"
+)
+
+
+def _read_local_storage_for_origin_js(expected_origin: Optional[str] = None) -> str:
+    if not expected_origin:
+        return _READ_LOCAL_STORAGE_JS
+    return (
+        "(() => {"
+        f" if (window.location.origin !== {json.dumps(expected_origin)}) return '__WRONG_ORIGIN__';"
+        " const items = [];"
+        " try {"
+        "   const storage = window.localStorage;"
+        "   if (!storage) return items;"
+        "   for (let i = 0; i < storage.length; i++) {"
+        "     const key = storage.key(i);"
+        "     if (key !== null) {"
+        "       const val = storage.getItem(key);"
+        "       if (val !== null) items.push({ name: String(key), value: String(val) });"
+        "     }"
+        "   }"
+        " } catch (e) {"
+        "   return null;"
+        " }"
+        " return items;"
+        "})()"
+    )
+
+
+def _write_local_storage_js(
+    items: List[Tuple[str, str]],
+    expected_origin: Optional[str] = None,
+) -> str:
+    payload = json.dumps(items)
+    check = (
+        f" if (window.location.origin !== {json.dumps(expected_origin)}) return '__WRONG_ORIGIN__';"
+        if expected_origin
+        else ""
+    )
+    return (
+        "(() => {"
+        f"{check}"
+        f" const items = {payload};"
+        " window.localStorage.clear();"
+        " for (const [k, v] of items) window.localStorage.setItem(k, v);"
+        " return true;"
+        "})()"
+    )
+
+
+def _origin_of(url: Optional[str]) -> Optional[str]:
+    """Canonical HTTP(S) origin (`scheme://host[:port]`) with lowercase
+    scheme/host and default `:80`/`:443` stripped, or None."""
+    if not url or not isinstance(url, str):
+        return None
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return None
+    scheme = (parts.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        return None
+    host = parts.hostname
+    if not host:
+        return None
+    try:
+        port = parts.port
+    except ValueError:
+        return None
+    host_fmt = f"[{host}]" if ":" in host else host
+    if port is not None and not (
+        (scheme == "http" and port == 80) or (scheme == "https" and port == 443)
+    ):
+        return f"{scheme}://{host_fmt}:{port}"
+    return f"{scheme}://{host_fmt}"
+
+
+def _normalize_storage_origins(
+    raw_origins: Any,
+) -> List[Tuple[str, List[Tuple[str, str]]]]:
+    """Normalize `storageState.origins` into `(canonical_origin, [(name, value), ...])`."""
+    if not isinstance(raw_origins, list):
+        return []
+    by_origin: "collections.OrderedDict[str, List[Tuple[str, str]]]" = collections.OrderedDict()
+    for entry in raw_origins:
+        if not isinstance(entry, dict):
+            continue
+        raw_origin = entry.get("origin")
+        origin = _origin_of(raw_origin)
+        if origin is None:
+            raise ProtocolException(
+                f"Error setting storage state: Invalid origin {raw_origin!r}"
+            )
+        items: List[Tuple[str, str]] = []
+        for kv in entry.get("localStorage") or ():
+            if isinstance(kv, dict) and kv.get("name") is not None and kv.get("value") is not None:
+                items.append((str(kv["name"]), str(kv["value"])))
+        by_origin[origin] = items
+    return list(by_origin.items())
+
+
+def _validate_storage_state(
+    state: Any,
+    *,
+    indexed_db: Any = None,
+    opfs: Any = None,
+    credentials: Any = None,
+) -> None:
+    """Refuse unsupported storage-state features (credentials, OPFS, IndexedDB)."""
+    if bool(credentials) or (isinstance(state, dict) and bool(state.get("credentials"))):
+        raise ProtocolException(
+            "virtual credentials in a storage state are not available: "
+            "WebAuthn is outside the perimeter this package covers"
+        )
+    origins = state.get("origins") if isinstance(state, dict) else None
+    has_opfs_origin = isinstance(origins, list) and any(
+        isinstance(o, dict) and bool(o.get("opfs")) for o in origins
+    )
+    if bool(opfs) or has_opfs_origin:
+        raise ProtocolException(
+            "OPFS in a storage state is not available: "
+            "origin private file system export/import is not implemented"
+        )
+    has_idb_origin = isinstance(origins, list) and any(
+        isinstance(o, dict) and bool(o.get("indexedDB")) for o in origins
+    )
+    if bool(indexed_db) or has_idb_origin:
+        raise ProtocolException(
+            "IndexedDB in a storage state is not available: "
+            "IndexedDB export/import is not implemented"
+        )
+
+
+def _prepare_cookies_for_engine(
+    cookies: Any, *, browser_name: str = "firefox"
+) -> List[Dict[str, Any]]:
+    """Validate and normalize cookies for `Browser.setCookies`:
+    - reject `about:blank` and `data:` URLs,
+    - validate `expires`,
+    - derive RFC 6265 default `domain`, `path`, and `secure` from `url`,
+    - strip insecure `sameSite="None"` when `Secure` is false."""
+    out: List[Dict[str, Any]] = []
+    for c in cookies or ():
+        if not isinstance(c, dict):
+            continue
+        item = dict(c)
+        name = str(item.get("name") or "")
+        raw_url = item.get("url")
+        if isinstance(raw_url, str) and raw_url:
+            low_url = raw_url.strip().lower()
+            if (
+                low_url == "about:blank"
+                or low_url.startswith("about:blank?")
+                or low_url.startswith("about:blank#")
+            ):
+                raise ProtocolException(f'Blank page can not have cookie "{name}"')
+            if low_url.startswith("data:"):
+                raise ProtocolException(f'Data URL page can not have cookie "{name}"')
+            try:
+                parts = urllib.parse.urlsplit(raw_url)
+            except ValueError as exc:
+                raise ProtocolException(f"Invalid cookie url {raw_url!r}") from exc
+            if not item.get("domain") and parts.hostname:
+                item["domain"] = parts.hostname
+            if not item.get("path"):
+                req_path = parts.path or ""
+                if not req_path or not req_path.startswith("/") or req_path.count("/") == 1:
+                    item["path"] = "/"
+                else:
+                    item["path"] = req_path[: req_path.rfind("/")] or "/"
+            if item.get("secure") is None and parts.scheme.lower() == "https":
+                item["secure"] = True
+        expires = item.get("expires")
+        if expires is not None:
+            if (
+                not isinstance(expires, (int, float))
+                or isinstance(expires, bool)
+                or (expires != -1 and (expires < 0 or expires > 253402300799))
+            ):
+                raise ProtocolException("Cookie should have a valid expires")
+        if item.get("secure") is not None:
+            is_secure = bool(item["secure"])
+        else:
+            is_secure = str(item.get("url") or "").lower().startswith("https://")
+        if item.get("sameSite") == "None" and not is_secure:
+            item.pop("sameSite", None)
+        out.append(item)
+    return out
+
+
+def _validate_geolocation(geo: Any) -> None:
+    """Validate Playwright geolocation coordinates and optional accuracy."""
+    if not isinstance(geo, dict):
+        raise ProtocolException("geolocation: expected object")
+    lat = geo.get("latitude")
+    if lat is None:
+        raise ProtocolException("geolocation.latitude: expected float, got undefined")
+    if not isinstance(lat, (int, float)) or isinstance(lat, bool):
+        raise ProtocolException(
+            f"geolocation.latitude: expected float, got {type(lat).__name__}"
+        )
+    if lat < -90 or lat > 90:
+        raise ProtocolException(
+            "geolocation.latitude: precondition -90 <= LATITUDE <= 90 failed."
+        )
+    lon = geo.get("longitude")
+    if lon is None:
+        raise ProtocolException("geolocation.longitude: expected float, got undefined")
+    if not isinstance(lon, (int, float)) or isinstance(lon, bool):
+        raise ProtocolException(
+            f"geolocation.longitude: expected float, got {type(lon).__name__}"
+        )
+    if lon < -180 or lon > 180:
+        raise ProtocolException(
+            "geolocation.longitude: precondition -180 <= LONGITUDE <= 180 failed."
+        )
+    acc = geo.get("accuracy")
+    if acc is not None:
+        if not isinstance(acc, (int, float)) or isinstance(acc, bool):
+            raise ProtocolException(
+                f"geolocation.accuracy: expected float, got {type(acc).__name__}"
+            )
+        if acc < 0:
+            raise ProtocolException(
+                "geolocation.accuracy: precondition 0 <= ACCURACY failed."
+            )
+
+
+def _decoded_post_data_size(raw: Any) -> int:
+    if raw is None:
+        return 0
+    if isinstance(raw, bytes):
+        return len(raw)
+    if isinstance(raw, str):
+        if not raw:
+            return 0
+        try:
+            return len(base64.b64decode(raw))
+        except Exception:
+            return len(raw.encode("utf-8"))
+    return 0
+
+
+def _compute_request_headers_size(
+    method: str, url: str, headers: List[Dict[str, str]]
+) -> int:
+    try:
+        parts = urllib.parse.urlsplit(url or "")
+        path = parts.path or "/"
+        target = f"{path}?{parts.query}" if parts.query else path
+    except ValueError:
+        target = "/"
+    size = len(f"{method or 'GET'} {target} HTTP/1.1\r\n".encode("latin-1", errors="replace"))
+    for h in headers:
+        name = h.get("name") or ""
+        value = h.get("value") or ""
+        size += len(f"{name}: {value}\r\n".encode("latin-1", errors="replace"))
+    size += 2
+    return max(0, size)
+
+
+def _validate_route_url(orig_url: str, new_url: str) -> None:
+    """Refuse a route URL override that changes protocol or lacks a scheme."""
+    try:
+        orig_parts = urllib.parse.urlsplit(orig_url or "")
+        new_parts = urllib.parse.urlsplit(new_url or "")
+    except ValueError:
+        raise ProtocolException(
+            "New URL must have same protocol as overridden URL"
+        )
+    if not new_parts.scheme or new_parts.scheme.lower() != orig_parts.scheme.lower():
+        raise ProtocolException(
+            "New URL must have same protocol as overridden URL"
+        )
+
+
 class RequestDispatcher(Dispatcher):
     TYPE = "Request"
     METHODS = {
@@ -3002,6 +5200,10 @@ class RequestDispatcher(Dispatcher):
         "rawRequestHeaders": "op_raw_request_headers",
         "failure": "op_failure",
     }
+
+    def answers_later(self, method: str, params: Dict) -> bool:
+        ready = getattr(self, "_response_ready", None)
+        return method == "response" and ready is not None and not ready.is_set()
 
     def __init__(self, server, page: "PageDispatcher", params: Dict) -> None:
         self.page = page
@@ -3017,16 +5219,31 @@ class RequestDispatcher(Dispatcher):
         #: sends it on somewhere else (`continued_at`). Its response is that
         #: URL's, as Playwright's server has it.
         self.url = params.get("url") or ""
+        self._method = params.get("method") or "GET"
+        self._post_data_size = _decoded_post_data_size(params.get("postData"))
         self._headers = _pack_headers(_headers_array(params.get("headers")))
         self.response: Optional["ResponseDispatcher"] = None
+        self._response_ready = threading.Event()
+        self._finished_event = threading.Event()
         #: Filled by `Network.requestFailed`. ⛔ None until it fails: an
         #: empty string would say "failed for no reason", which is a different
         #: answer from "did not fail".
         self.failure: Optional[str] = None
         frame_id = params.get("frameId") or page.frame.frame_id
+        redirected_from = None
+        rf_id = params.get("redirectedFrom")
+        if rf_id:
+            cand = getattr(page, "_requests", {}).get(rf_id)
+            if cand is None or getattr(cand, "disposed", False):
+                for old in reversed(getattr(page, "_request_log", ())):
+                    if getattr(old, "request_id", None) == rf_id and not getattr(old, "disposed", False):
+                        cand = old
+                        break
+            if cand is not None and not getattr(cand, "disposed", False):
+                redirected_from = cand.channel
         super().__init__(server, page, {
             "url": self.url,
-            "method": params.get("method") or "GET",
+            "method": self._method,
             "headers": _unpack_headers(self._headers),
             # ⛔ OMITTED WHEN ABSENT, never sent as null. The client reads
             # `initializer.get("postData")` and base64-decodes anything that is
@@ -3045,6 +5262,8 @@ class RequestDispatcher(Dispatcher):
             # looking.
             **({"postData": params["postData"]}
                if params.get("postData") is not None else {}),
+            **({"redirectedFrom": redirected_from}
+               if redirected_from is not None else {}),
             "isNavigationRequest": bool(self.navigation_id),
             "resourceType": _resource_type(params),
             "frame": page.frame_for(frame_id).channel,
@@ -3053,6 +5272,13 @@ class RequestDispatcher(Dispatcher):
     @property
     def raw_headers(self) -> List[Dict[str, str]]:
         return _unpack_headers(self._headers)
+
+    def request_headers_size(self) -> int:
+        return _compute_request_headers_size(
+            getattr(self, "_method", "GET"),
+            getattr(self, "url", ""),
+            self.raw_headers,
+        )
 
     def announced(self) -> None:
         """⛔ THE ANNOUNCEMENT CARRIED THEM AND NOTHING READS THEM AGAIN: the client takes
@@ -3065,6 +5291,23 @@ class RequestDispatcher(Dispatcher):
     def released(self) -> None:
         self._headers = ()
         self.response = None
+        self.mark_ended()
+
+    def mark_response(self, response: "ResponseDispatcher") -> None:
+        """Record the received response and wake any waiter in `op_response`."""
+        self.response = response
+        ready = getattr(self, "_response_ready", None)
+        if ready is not None:
+            ready.set()
+
+    def mark_ended(self) -> None:
+        """Mark the request finished/failed/aborted/closed and wake all waiters."""
+        ready = getattr(self, "_response_ready", None)
+        if ready is not None:
+            ready.set()
+        finished = getattr(self, "_finished_event", None)
+        if finished is not None:
+            finished.set()
 
     def continued_at(self, url: str) -> None:
         """A route sent this request on to `url`.
@@ -3079,11 +5322,35 @@ class RequestDispatcher(Dispatcher):
         the route had sent it to (B326)."""
         self.url = url
         if self.navigation_id:
-            self.page.lifecycle.went_to(self.navigation_id, url)
+            # Chromium's Fetch.continueRequest(url=...) transparently proxies
+            # the response while committing Page.frameNavigated at the original
+            # navigation URL; only Firefox Juggler commits at the overridden URL.
+            browser = getattr(getattr(self.page, "context", None), "browser", None)
+            if getattr(browser, "browser_name", "firefox") != "chromium":
+                self.page.lifecycle.went_to(self.navigation_id, url)
 
     def op_response(self, params: Dict) -> Any:
+        ready = getattr(self, "_response_ready", None)
+        page = getattr(self, "page", None)
+        if ready is not None and not ready.is_set():
+            lifecycle = getattr(page, "lifecycle", None)
+            shutdown_ev = getattr(getattr(self, "server", None), "_shutdown_event", None)
+            while not ready.wait(0.2):
+                if (
+                    self.disposed
+                    or getattr(page, "disposed", False)
+                    or getattr(page, "_announced_closed", False)
+                    or getattr(page, "_crashed", False)
+                    or getattr(lifecycle, "_gone", False)
+                    or (shutdown_ev is not None and shutdown_ev.is_set())
+                ):
+                    break
         resp = self.response
-        return {"response": resp.channel if (resp is not None and not resp.disposed) else None}
+        if resp is not None and not resp.disposed:
+            return {"response": resp.channel}
+        if getattr(page, "_crashed", False) and not self.failure:
+            raise juggler.TargetClosedError("Page crashed")
+        return {"response": None}
 
     def op_raw_request_headers(self, params: Dict) -> Any:
         return {"headers": self.raw_headers}
@@ -3106,14 +5373,27 @@ class ResponseDispatcher(Dispatcher):
         "sizes": "op_sizes",
         "httpVersion": "op_http_version",
     }
+    _LATER_METHODS = frozenset(("body", "sizes"))
+
+    def answers_later(self, method: str, params: Dict) -> bool:
+        return method in self._LATER_METHODS
 
     def __init__(self, server, request: RequestDispatcher,
                  params: Dict) -> None:
         self.request = request
+        self.status = int(params.get("status") or 0)
         self._headers = _pack_headers(_headers_array(params.get("headers")))
         self.protocol_version = params.get("protocolVersion") or ""
         self._remote = (sys.intern(params.get("remoteIPAddress") or ""),
                         int(params.get("remotePort") or 0))
+        self._transfer_size: Optional[int] = None
+        self._encoded_body_size: Optional[int] = None
+        raw_hdr_size = params.get("responseHeadersSize")
+        self._response_headers_size: Optional[int] = (
+            max(0, int(raw_hdr_size))
+            if isinstance(raw_hdr_size, (int, float)) and not isinstance(raw_hdr_size, bool)
+            else None
+        )
         # The certificate the engine read off the channel, or None for a
         # response that did not come over TLS.
         self.security_details = _shared_details(params.get("securityDetails"))
@@ -3174,6 +5454,10 @@ class ResponseDispatcher(Dispatcher):
         second field cannot be forwarded even though it is the more
         interesting of the two.
         """
+        if 300 <= getattr(self, "status", 0) < 400:
+            raise ProtocolException(
+                "Response body is unavailable for redirect responses"
+            )
         page = self.request.page
 
         # ⛔ THE ENGINE ONLY HAS THE BODY ONCE THE REQUEST HAS FINISHED, and
@@ -3191,10 +5475,42 @@ class ResponseDispatcher(Dispatcher):
         # deadline is short and its expiry is not fatal: the send below runs
         # anyway, and a genuine absence still surfaces as the engine's error
         # rather than as a hang.
-        deadline = time.monotonic() + 10.0
         rid = self.request.request_id
-        while rid in getattr(page, "_requests", {}) and time.monotonic() < deadline:
-            time.sleep(0.02)
+        finished = getattr(self.request, "_finished_event", None)
+        if finished is not None and rid in getattr(page, "_requests", {}):
+            deadline = time.monotonic() + 10.0
+            lifecycle = getattr(page, "lifecycle", None)
+            shutdown_ev = getattr(getattr(self, "server", None), "_shutdown_event", None)
+            while not finished.is_set():
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                if (
+                    self.disposed
+                    or getattr(page, "disposed", False)
+                    or getattr(page, "_announced_closed", False)
+                    or getattr(page, "_crashed", False)
+                    or getattr(lifecycle, "_gone", False)
+                    or (shutdown_ev is not None and shutdown_ev.is_set())
+                ):
+                    break
+                finished.wait(min(0.2, left))
+
+        if getattr(page, "_crashed", False):
+            raise juggler.TargetClosedError("Page crashed")
+        if (
+            self.disposed
+            or getattr(page, "disposed", False)
+            or getattr(page, "_announced_closed", False)
+            or getattr(getattr(self, "server", None), "_is_shut_down", False)
+            or (
+                getattr(getattr(self, "server", None), "_shutdown_event", None) is not None
+                and self.server._shutdown_event.is_set()
+            )
+        ):
+            raise juggler.TargetClosedError(
+                "Target page, context or browser has been closed"
+            )
 
         # ⛔ `page.send`, NOT `page.conn.send`: the command lives on
         # PageHandler, so it is scoped to a SESSION. Sent without one the
@@ -3220,6 +5536,15 @@ class ResponseDispatcher(Dispatcher):
         return {"binary": answer.get("base64body") or ""}
 
     def op_raw_response_headers(self, params: Dict) -> Any:
+        req = getattr(self, "request", None)
+        page = getattr(req, "page", None) if req is not None else None
+        conn = getattr(page, "conn", None) if page is not None else None
+        peek = getattr(conn, "peek_response_extra_headers", None)
+        rid = getattr(req, "request_id", None) if req is not None else None
+        if peek is not None and rid:
+            extra = peek(getattr(page, "session", None), rid)
+            if extra:
+                self._headers = _pack_headers(_headers_array(extra))
         return {"headers": self.raw_headers}
 
     def op_http_version(self, params: Dict) -> Any:
@@ -3242,8 +5567,57 @@ class ResponseDispatcher(Dispatcher):
         return {"value": self.remote if self.remote["ipAddress"] else None}
 
     def op_sizes(self, params: Dict) -> Any:
-        return {"sizes": {"requestBodySize": 0, "requestHeadersSize": 0,
-                          "responseBodySize": 0, "responseHeadersSize": 0}}
+        req = self.request
+        page = getattr(req, "page", None)
+        finished = getattr(req, "_finished_event", None)
+        if finished is not None and not finished.is_set():
+            deadline = time.monotonic() + 10.0
+            lifecycle = getattr(page, "lifecycle", None)
+            shutdown_ev = getattr(getattr(self, "server", None), "_shutdown_event", None)
+            while not finished.is_set():
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                if (
+                    self.disposed
+                    or getattr(req, "disposed", False)
+                    or getattr(page, "disposed", False)
+                    or getattr(page, "_announced_closed", False)
+                    or getattr(page, "_crashed", False)
+                    or getattr(lifecycle, "_gone", False)
+                    or (shutdown_ev is not None and shutdown_ev.is_set())
+                ):
+                    break
+                finished.wait(min(0.2, left))
+        req_body_size = max(0, int(getattr(req, "_post_data_size", 0) or 0))
+        if hasattr(req, "request_headers_size"):
+            req_headers_size = max(0, int(req.request_headers_size()))
+        else:
+            req_headers_size = _compute_request_headers_size(
+                getattr(req, "_method", "GET"),
+                getattr(req, "url", ""),
+                getattr(req, "raw_headers", []),
+            )
+        encoded_body = getattr(self, "_encoded_body_size", None)
+        transfer_size = getattr(self, "_transfer_size", None)
+        explicit_hdr = getattr(self, "_response_headers_size", None)
+        resp_body_size = max(0, int(encoded_body)) if encoded_body is not None else 0
+        if explicit_hdr is not None:
+            resp_headers_size = max(0, int(explicit_hdr))
+        elif transfer_size is not None and encoded_body is not None:
+            resp_headers_size = max(0, int(transfer_size) - int(encoded_body))
+        elif transfer_size is not None:
+            resp_headers_size = max(0, int(transfer_size))
+        else:
+            resp_headers_size = 0
+        return {
+            "sizes": {
+                "requestBodySize": req_body_size,
+                "requestHeadersSize": req_headers_size,
+                "responseBodySize": resp_body_size,
+                "responseHeadersSize": resp_headers_size,
+            }
+        }
 
 
 class RouteDispatcher(Dispatcher):
@@ -3319,17 +5693,30 @@ class RouteDispatcher(Dispatcher):
                           {"errorCode": params.get("errorCode") or "failed"})
 
     def op_continue(self, params: Dict) -> Any:
+        new_url = params.get("url")
+        if new_url:
+            _validate_route_url(self.request.url, new_url)
         payload = only_set({
-            "url": params.get("url"),
+            "url": new_url,
             "method": params.get("method"),
             "headers": _headers_array(params.get("headers"))
                        if params.get("headers") is not None else None,
             "postData": params.get("postData"),
         })
+        if params.get("method"):
+            self.request._method = str(params["method"])
+        if params.get("headers") is not None:
+            self.request._headers = _pack_headers(
+                _headers_array(params.get("headers"))
+            )
+        if params.get("postData") is not None:
+            self.request._post_data_size = _decoded_post_data_size(
+                params.get("postData")
+            )
         # Before the command, not after: the document may commit before its
         # reply is read, and the lifecycle judges the commit by this.
-        if params.get("url"):
-            self.request.continued_at(params["url"])
+        if new_url:
+            self.request.continued_at(new_url)
         return self._send("Network.resumeInterceptedRequest", payload)
 
     def op_fulfill(self, params: Dict) -> Any:
@@ -3357,8 +5744,11 @@ class RouteDispatcher(Dispatcher):
         }))
 
     def op_redirect(self, params: Dict) -> Any:
+        new_url = params["url"]
+        _validate_route_url(self.request.url, new_url)
+        self.request.continued_at(new_url)
         return self._send("Network.resumeInterceptedRequest",
-                          {"url": params["url"]})
+                          {"url": new_url})
 
 
 
@@ -3382,7 +5772,7 @@ class _Adoption:
     the build, between the build and the wait, and a command answered 'cannot find session').
     """
 
-    __slots__ = ("target_id", "opener", "context_id", "requested", "state", "gone", "page", "session", "trace", "t0", "downloads")
+    __slots__ = ("target_id", "opener", "context_id", "requested", "state", "gone", "internal", "page", "session", "trace", "t0", "downloads")
 
     #: What the engine says about a target that the trace keeps (the events of its page's birth and of its disappearance).
     TRACED = ("Page.frameAttached", "Page.navigationStarted", "Page.navigationCommitted", "Page.navigationAborted",
@@ -3404,6 +5794,7 @@ class _Adoption:
         #: Playwright's server says them (the popup is reported, then the download of the opener).
         self.downloads: List = []
         self.requested: Optional[bool] = None
+        self.internal = False
         self.state = "attached"
         self.gone = False
         self.page: Optional["PageDispatcher"] = None
@@ -3593,7 +5984,73 @@ class PageDispatcher(Dispatcher):
         "runBeforeUnload": "op_run_before_unload",
         "addInitScript": "op_add_init_script",
         "setNetworkInterceptionPatterns": "op_set_interception",
+        "setExtraHTTPHeaders": "op_set_extra_headers",
+        "setWebSocketInterceptionPatterns": "op_set_ws_interception",
     }
+    _LATER_METHODS = frozenset(("goBack", "goForward", "reload", "screenshot"))
+    _CRASH_ALLOWED_METHODS = frozenset((
+        "close",
+        "goBack",
+        "goForward",
+        "reload",
+        "updateSubscription",
+        "__waitInfo__",
+    ))
+
+    def answers_later(self, method: str, params: Dict) -> bool:
+        return method in self._LATER_METHODS
+
+    def call(self, method: str, params: Dict) -> Any:
+        if self._crashed and method not in self._CRASH_ALLOWED_METHODS:
+            raise juggler.TargetClosedError("Page crashed")
+        try:
+            result = super().call(method, params)
+        except (
+            juggler.TargetClosedError,
+            juggler.ProtocolError,
+            ContextDestroyed,
+            FrameDetached,
+            NavigationError,
+        ) as exc:
+            if self._crashed and method not in ("close", "updateSubscription", "__waitInfo__"):
+                raise juggler.TargetClosedError("Page crashed") from exc
+            if (
+                method not in ("close", "updateSubscription", "__waitInfo__")
+                and isinstance(exc, juggler.ProtocolError)
+                and "did not handle mouse event" in str(exc)
+                and (self._announced_closed or self.disposed)
+            ):
+                raise juggler.TargetClosedError(
+                    "Target page, context or browser has been closed"
+                ) from exc
+            raise
+        if isinstance(result, Deferred) and method not in ("close", "updateSubscription", "__waitInfo__"):
+            orig_work = result._work
+
+            def _wrapped() -> Any:
+                try:
+                    return orig_work()
+                except (
+                    juggler.TargetClosedError,
+                    juggler.ProtocolError,
+                    ContextDestroyed,
+                    FrameDetached,
+                    NavigationError,
+                ) as exc:
+                    if self._crashed:
+                        raise juggler.TargetClosedError("Page crashed") from exc
+                    if (
+                        isinstance(exc, juggler.ProtocolError)
+                        and "did not handle mouse event" in str(exc)
+                        and (self._announced_closed or self.disposed)
+                    ):
+                        raise juggler.TargetClosedError(
+                            "Target page, context or browser has been closed"
+                        ) from exc
+                    raise
+
+            result._work = _wrapped
+        return result
 
     _crashed = False
     _is_popup = False
@@ -3635,6 +6092,8 @@ class PageDispatcher(Dispatcher):
         self._resources_released = False
         self._is_popup = opener is not None
         self._crashed = False
+        self._close_reason: Optional[str] = None
+        self._extra_headers: List[Dict[str, Any]] = []
         # The id Juggler gave the running screencast, or None. One per page,
         # because the engine holds one capture sink per window.
         self._screencast_id: Optional[str] = None
@@ -3754,8 +6213,9 @@ class PageDispatcher(Dispatcher):
             session, self.lifecycle, self.injected, self.number)
         #: The viewport as the client was told it (the initializer's, then
         #: `setViewportSize`): the hand plans inside it, unless the page is not pinned (`planning_viewport`).
-        self.viewport_size = _viewport_as_told(context.options.get("viewport")) or {
-            "width": 1280, "height": 720}
+        fallback_fn = getattr(context.browser, "default_viewport_fallback", None)
+        fallback_vp = fallback_fn() if callable(fallback_fn) else {"width": 1280, "height": 720}
+        self.viewport_size = _viewport_as_told(context.options.get("viewport")) or fallback_vp
         #: ⛔ A POPUP THE ENGINE DID NOT PIN has no viewport of its own: its size is its window's, which can still change after its first
         #: script, so the client is told none (`viewport_size` None, Playwright's meaning of a page whose viewport is not emulated) and
         #: the wrapper reads the size when it needs it (`planning_viewport`). True from birth for a popup under the declared default;
@@ -3771,6 +6231,7 @@ class PageDispatcher(Dispatcher):
             self.planning_viewport,
             draws=context.browser.pointer_draws)
         self._frames: Dict[str, Any] = {}
+        self._next_frame_seq = 0
         #: The child frames the client was told of (`frameAttached`), to tell it of the ones born before the hook was in.
         self._told_attached: set = set()
         self._requests: Dict[str, Any] = {}
@@ -3789,6 +6250,7 @@ class PageDispatcher(Dispatcher):
         # the same logs and caps them for the same reason.
         self._console_log: List[Dict] = []
         self._error_log: List[Dict] = []
+        self._nav_gen: int = 0
         #: ⛔ Capped like the others: a page that fetches in a loop
         #: must not exhaust the process driving it.
         self._request_log: List[Any] = []
@@ -3812,15 +6274,26 @@ class PageDispatcher(Dispatcher):
         # a popup commits and loads on its own time - what it did between its attach and this line was heard by the lifecycle and by
         # nobody that tells the client.
         known = self.lifecycle.frame(self.main_frame_id)
+        initial_url = getattr(known, "url", "") or ""
+        if (
+            self._is_popup
+            and not getattr(self.lifecycle, "ready", False)
+            and initial_url == "about:blank"
+            and (not getattr(known, "_commits", None) or known._commits[-1][1] is None)
+        ):
+            initial_url = ""
         self.frame = FrameDispatcher(
             server, self, self.main_frame_id,
-            url=getattr(known, "url", "") or "",
+            url=initial_url,
             name=getattr(known, "name", "") or "",
             load_states=[
                 s for s in sorted(getattr(known, "states", []) or [])
                 if s in _PLAYWRIGHT_LOAD_STATES
             ] or None,
             told_commit=self._last_commit(known))
+        record = getattr(context, "_record_origin", None)
+        if record is not None:
+            record(self.frame.url)
         viewport = self.told_viewport()
         # `pageNumber` is ours, not Playwright's: the number the page's
         # rhythms are drawn under (`pointer.py` and the actions' nonce read it
@@ -3939,6 +6412,8 @@ class PageDispatcher(Dispatcher):
             self.conn.send("Browser.getInfo", {}, timeout=5.0)
         except Exception:
             pass
+        if self._is_popup and getattr(self.lifecycle, "ready", False):
+            self._reconcile_frames()
 
     def _install_events(self) -> None:
         """Turn Juggler events into protocol events.
@@ -4092,6 +6567,15 @@ class PageDispatcher(Dispatcher):
     def _reconcile_frame(self, frame: "FrameDispatcher", known: Any) -> None:
         url, name = known.url or "", known.name or ""
         commit = self._last_commit(known)
+        if (
+            self._is_popup
+            and frame is self.frame
+            and not getattr(self.lifecycle, "ready", False)
+            and not getattr(self, "_announced", False)
+            and url == "about:blank"
+            and (not getattr(known, "_commits", None) or known._commits[-1][1] is None)
+        ):
+            url = ""
         # A document the client was not told: a different address or name, or the same ones with another commit (a reload, a
         # navigation to the same address, between the snapshot and the hook).
         if url and ((url, name) != (frame.url, frame.name) or commit != frame.told_commit):     # no address yet: nothing committed
@@ -4103,6 +6587,9 @@ class PageDispatcher(Dispatcher):
             navigation = known._commits[-1][1] if known._commits else None
             frame.emit("navigated", {"url": url, "name": name, "newDocument": self.navigation_document(navigation)})
             frame.committed_url = url
+            record = getattr(getattr(self, "context", None), "_record_origin", None)
+            if record is not None:
+                record(url)
         for state in self.CANON_STATES:
             if state not in _PLAYWRIGHT_LOAD_STATES:
                 continue
@@ -4177,6 +6664,9 @@ class PageDispatcher(Dispatcher):
             # `_onSameDocumentNavigation` sends.
             child.url = url or ""
             child.emit("navigated", {"url": child.url, "name": child.name})
+            record = getattr(getattr(self, "context", None), "_record_origin", None)
+            if record is not None:
+                record(child.url)
         elif what == "commit":
             # ⛔ FROM HERE, LIKE `sameDocument`, AND FOR THE SAME REASON. Sent
             # from `_on_juggler_event`, this page's own listener, it ran after
@@ -4187,8 +6677,30 @@ class PageDispatcher(Dispatcher):
             # the page is closed: `_deliver` would not have delivered it.
             if self._announced_closed:
                 return
+            if (
+                self._is_popup
+                and frame_id == self.frame.frame_id
+                and not getattr(self.lifecycle, "ready", False)
+                and not getattr(self, "_announced", False)
+                and (url or "") == "about:blank"
+                and navigation is None
+            ):
+                return
             if frame_id == self.frame.frame_id:
+                self._nav_gen = getattr(self, "_nav_gen", 0) + 1
                 self._crashed = False
+                clear_crashed = getattr(self.lifecycle, "clear_crashed", None)
+                if clear_crashed is not None:
+                    clear_crashed()
+                inj_clear = getattr(getattr(self, "injected", None), "clear_crashed", None)
+                if inj_clear is not None:
+                    inj_clear()
+            if getattr(child, "_has_committed", False):
+                seq = getattr(self, "_next_frame_seq", 0) + 1
+                self._next_frame_seq = seq
+                child._frame_seq = seq
+            elif (url or "") and (url or "") != "about:blank":
+                child._has_committed = True
             self._forget_said_before_announcement(child)
             for state in ("commit", "domcontentloaded", "load", "networkidle"):
                 child.emit("loadstate", {"remove": state})
@@ -4202,6 +6714,9 @@ class PageDispatcher(Dispatcher):
             })
             child.emit("loadstate", {"add": "commit"})
             child.committed_url = child.url
+            record = getattr(getattr(self, "context", None), "_record_origin", None)
+            if record is not None:
+                record(child.url)
 
     #: Events held while the page is being built. The birth of a page is a
     #: burst of a few dozen; a page that never finishes building must not
@@ -4326,41 +6841,85 @@ class PageDispatcher(Dispatcher):
         if method == "Page.screencastFrame":
             self._on_screencast_frame(params)
         elif method == "Runtime.console":
-            # ⛔ THE LOG FILLS HERE, not inside `console_messages()`. A log
-            # filled on request can only ever hold what arrived AFTER the
-            # request, which is nothing: `page.console_messages()` would always
-            # answer an empty list and look like a page that prints nothing.
-            # ⛔ ONE DICT, TWO CONSUMERS, and it used to be two identical
-            # literals. The log and the live listener have to agree by
-            # CONSTRUCTION: with two copies, populating `args` for real in one
-            # of them - the obvious next change to this line - silently makes
-            # `page.console_messages()` disagree with `page.on("console")`,
-            # and nothing would fail. Sharing the object is safe because
-            # `_remember` only appends and the client-side transform
-            # (`_replace_guids_with_channels`) builds a new dict rather than
-            # mutating this one.
+            raw_args = params.get("args") or []
+            arg_channels: List[Dict[str, Any]] = []
+            target_frame = getattr(self, "frame", None)
+            ctx_id = params.get("executionContextId")
+            if (
+                target_frame is not None
+                and getattr(self, "server", None) is not None
+                and not getattr(self, "disposed", False)
+                and not getattr(target_frame, "disposed", False)
+            ):
+                if ctx_id and getattr(self, "injected", None) is not None:
+                    foc = getattr(self.injected, "frame_of_context", None)
+                    fid = foc(ctx_id) if callable(foc) else None
+                    if fid and hasattr(self, "frame_for"):
+                        try:
+                            cand = self.frame_for(fid)
+                            if not getattr(cand, "disposed", False):
+                                target_frame = cand
+                        except Exception:
+                            pass
+                for a in raw_args:
+                    if not isinstance(a, dict):
+                        continue
+                    oid = str(a.get("objectId") or "")
+                    preview = _console_text([a])
+                    is_node = a.get("subtype") == "node"
+                    try:
+                        h = ElementHandleDispatcher(
+                            self.server,
+                            target_frame,
+                            oid,
+                            preview=preview,
+                            world="caller",
+                            remote=a,
+                            node=is_node,
+                            context=ctx_id if oid else None,
+                        )
+                        if not h.disposed:
+                            arg_channels.append(h.channel)
+                    except Exception:
+                        pass
             entry = {
                 "page": self.channel,
                 "type": params.get("type") or "log",
-                "text": _console_text(params.get("args") or []),
-                "args": [],
+                "text": _console_text(raw_args),
+                "args": arg_channels,
                 "location": _location(params.get("location")),
                 "timestamp": time.time() * 1000.0,
             }
-            self._remember(self._console_log, entry)
+            self._remember(self._console_log, (getattr(self, "_nav_gen", 0), entry))
             self.context.emit("console", entry)
         elif method == "Page.uncaughtError":
             # Same single-dict rule as the console branch above.
+            raw_msg = str(params.get("message") or "")
+            raw_name = params.get("name")
+            if isinstance(raw_name, str) and raw_name:
+                err_name, err_msg = raw_name, raw_msg
+            else:
+                text = raw_msg
+                if text.startswith("Uncaught "):
+                    text = text[len("Uncaught "):]
+                if ": " in text:
+                    cand_name, cand_msg = text.split(": ", 1)
+                    if "\n" not in cand_name and " " not in cand_name and cand_name:
+                        err_name, err_msg = cand_name, cand_msg
+                    else:
+                        err_name, err_msg = "Error", raw_msg
+                else:
+                    err_name, err_msg = "Error", raw_msg
             failure = {
                 "page": self.channel,
                 "error": {"error": {
-                    "name": "Error",
-                    "message": params.get("message") or "",
+                    "name": err_name,
+                    "message": err_msg,
                     "stack": params.get("stack") or "",
                 }},
                 "location": _error_location(params.get("location")),
             }
-            self._remember(self._error_log, failure)
+            self._remember(self._error_log, (getattr(self, "_nav_gen", 0), failure))
             self.context.emit("pageError", failure)
         elif method == "Page.dialogOpened":
             # Clocked at the event, on the reader thread, so the answer's pause
@@ -4395,6 +6954,10 @@ class PageDispatcher(Dispatcher):
             self._on_binding_called(params)
         elif method == "Page.crashed":
             self._crashed = True
+            self._end_inflight_requests()
+            on_crashed = getattr(self.lifecycle, "on_crashed", None)
+            if on_crashed is not None:
+                on_crashed()
             with self.injected._contexts_changed:
                 self.injected._contexts_changed.notify_all()
             self.emit("crash")
@@ -4439,7 +7002,11 @@ class PageDispatcher(Dispatcher):
                 if params.get("isIntercepted"):
                     self._let_through(params.get("requestId"))
                 return
-            self._requests[params.get("requestId")] = request
+            rid = params.get("requestId")
+            prev = self._requests.get(rid)
+            if prev is not None and prev is not request:
+                prev.mark_ended()
+            self._requests[rid] = request
             self._remember(self._request_log, request)
             if request.navigation_id:
                 self._remember_navigation(request)
@@ -4453,50 +7020,65 @@ class PageDispatcher(Dispatcher):
             if request is not None and not request.disposed:
                 response = ResponseDispatcher(self.server, request, params)
                 if not response.disposed:
-                    request.response = response
+                    request.mark_response(response)
                     self.context.emit("response", {"response": response.channel,
                                                    "page": self.channel})
+                else:
+                    request.mark_ended()
         elif method == "Network.requestFinished":
             request = self._requests.pop(params.get("requestId"), None)
-            if request is not None and not request.disposed:
-                resp = request.response
-                if resp is not None and resp.disposed:
-                    resp = None
-                if resp is not None:
-                    resp.protocol_version = (
-                        params.get("protocolVersion") or "")
-                    if params.get("rawHeaders"):
-                        resp._headers = _pack_headers(
-                            _headers_array(params.get("rawHeaders"))
-                        )
-                self.context.emit("requestFinished", {
-                    "request": request.channel,
-                    "response": resp.channel if resp is not None else None,
-                    "responseEndTiming": params.get("responseEndTime") or 0,
-                    "page": self.channel,
-                })
+            if request is not None:
+                if not request.disposed:
+                    resp = request.response
+                    if resp is not None and resp.disposed:
+                        resp = None
+                    if resp is not None:
+                        resp.protocol_version = (
+                            params.get("protocolVersion") or "")
+                        if params.get("rawHeaders"):
+                            resp._headers = _pack_headers(
+                                _headers_array(params.get("rawHeaders"))
+                            )
+                        ts = params.get("transferSize")
+                        if isinstance(ts, (int, float)) and not isinstance(ts, bool):
+                            resp._transfer_size = max(0, int(ts))
+                        ebs = params.get("encodedBodySize")
+                        if isinstance(ebs, (int, float)) and not isinstance(ebs, bool):
+                            resp._encoded_body_size = max(0, int(ebs))
+                        rhs = params.get("responseHeadersSize")
+                        if isinstance(rhs, (int, float)) and not isinstance(rhs, bool):
+                            resp._response_headers_size = max(0, int(rhs))
+                    self.context.emit("requestFinished", {
+                        "request": request.channel,
+                        "response": resp.channel if resp is not None else None,
+                        "responseEndTiming": params.get("responseEndTime") or 0,
+                        "page": self.channel,
+                    })
+                request.mark_ended()
         elif method == "Network.requestFailed":
             request = self._requests.pop(params.get("requestId"), None)
-            if request is not None and not request.disposed:
-                request.failure = params.get("errorCode") or "failed"
-                self.context.emit("requestFailed", {
-                    "request": request.channel,
-                    # ⛔ NOT OPTIONAL. `_browser_context.py` reads it with
-                    # `params["responseEndTiming"]`, square brackets, so its
-                    # absence is a `KeyError` INSIDE the client's event
-                    # handler - and that handler runs on the read loop, so the
-                    # error surfaces attached to whatever command happened to
-                    # be in flight. It was measured as
-                    # `Browser.close: 'responseEndTiming'`, which names a
-                    # command that has nothing to do with it. The sibling
-                    # event `requestFinished` already carried it; this one was
-                    # missed, and only a flow with a FAILING request reaches
-                    # it, which is why five files of transport judging never
-                    # did.
-                    "responseEndTiming": params.get("responseEndTime") or 0,
-                    "failureText": params.get("errorCode") or "failed",
-                    "page": self.channel,
-                })
+            if request is not None:
+                if not request.disposed:
+                    request.failure = params.get("errorCode") or "failed"
+                    self.context.emit("requestFailed", {
+                        "request": request.channel,
+                        # ⛔ NOT OPTIONAL. `_browser_context.py` reads it with
+                        # `params["responseEndTiming"]`, square brackets, so its
+                        # absence is a `KeyError` INSIDE the client's event
+                        # handler - and that handler runs on the read loop, so the
+                        # error surfaces attached to whatever command happened to
+                        # be in flight. It was measured as
+                        # `Browser.close: 'responseEndTiming'`, which names a
+                        # command that has nothing to do with it. The sibling
+                        # event `requestFinished` already carried it; this one was
+                        # missed, and only a flow with a FAILING request reaches
+                        # it, which is why five files of transport judging never
+                        # did.
+                        "responseEndTiming": params.get("responseEndTime") or 0,
+                        "failureText": params.get("errorCode") or "failed",
+                        "page": self.channel,
+                    })
+                request.mark_ended()
         # `Page.navigationCommitted` and `Page.sameDocumentNavigation` are not
         # handled here: the lifecycle announces them (`_on_lifecycle`), so the
         # `navigated` they cause goes up BEFORE a wait they end answers.
@@ -4664,6 +7246,15 @@ class PageDispatcher(Dispatcher):
                 self._frames[frame_id] = made
             return made
 
+    def frame_by_seq(self, seq: int) -> Optional["FrameDispatcher"]:
+        if seq == 0:
+            return self.frame
+        with self._frames_lock:
+            for fr in self._frames.values():
+                if not fr.disposed and not fr.detached and getattr(fr, "_frame_seq", None) == seq:
+                    return fr
+        return None
+
     def op_set_interception(self, params: Dict) -> Any:
         """`page.route()`: hold this page's requests until a handler answers.
 
@@ -4678,6 +7269,17 @@ class PageDispatcher(Dispatcher):
         self.send("Network.setRequestInterception", {"enabled": wanted})
         self.intercepting = wanted
         return None
+
+    def op_set_extra_headers(self, params: Dict) -> Any:
+        headers = list(params.get("headers") or [])
+        self.send("Network.setExtraHTTPHeaders", {"headers": headers})
+        self._extra_headers = headers
+        return None
+
+    def op_set_ws_interception(self, params: Dict) -> Any:
+        raise ProtocolException(
+            perimeter.refusal("setWebSocketInterceptionPatterns")
+        )
 
     def _offer_route(self, request: "RequestDispatcher") -> None:
         """Hand a held request to whoever asked to hold it.
@@ -4776,6 +7378,12 @@ class PageDispatcher(Dispatcher):
         """
         frame_id = self.frame.frame_id
         self._crashed = False
+        clear_crashed = getattr(self.lifecycle, "clear_crashed", None)
+        if clear_crashed is not None:
+            clear_crashed()
+        inj_clear = getattr(getattr(self, "injected", None), "clear_crashed", None)
+        if inj_clear is not None:
+            inj_clear()
         # ⛔ THE MARK IS TAKEN FIRST. History gives back no navigationId, so
         # the only thing to anchor the wait on is that the frame has moved -
         # and reading it after the command would sometimes read the new one.
@@ -4919,10 +7527,16 @@ class PageDispatcher(Dispatcher):
         return None
 
     def op_set_viewport_size(self, params: Dict) -> Any:
+        vp = params.get("viewportSize")
+        if vp is not None:
+            browser = getattr(getattr(self, "context", None), "browser", None)
+            validate = getattr(browser, "_validate_viewport", None)
+            if callable(validate):
+                validate(vp)
         self.send("Page.setViewportSize", only_set(
-            {"viewportSize": params.get("viewportSize")}))
-        if params.get("viewportSize"):
-            self.viewport_size = params["viewportSize"]
+            {"viewportSize": vp}))
+        if vp:
+            self.viewport_size = vp
             self.viewport_unpinned = False          # a size the client set pins the page
         return None
 
@@ -5073,7 +7687,35 @@ class PageDispatcher(Dispatcher):
         """⛔ The engine answers base64 and the client wants base64: it does
         NOT want bytes. Decoding here would send a str() of a bytes object."""
         if self._crashed:
-            raise ProtocolException("Page crashed")
+            raise juggler.TargetClosedError("Page crashed")
+        shot_type = params.get("type") or "png"
+        quality = params.get("quality")
+        if quality is not None:
+            if shot_type == "png":
+                raise ProtocolException(
+                    "options.quality is unsupported for the png screenshots"
+                )
+            if (
+                not isinstance(quality, (int, float))
+                or isinstance(quality, bool)
+                or quality < 0
+                or quality > 100
+            ):
+                raise ProtocolException(
+                    f"Expected options.quality to be between 0 and 100 (inclusive), got {quality}"
+                )
+        raw_clip = params.get("clip")
+        if raw_clip is not None:
+            cw = raw_clip.get("width", 0)
+            ch = raw_clip.get("height", 0)
+            if cw <= 0:
+                raise ProtocolException(
+                    "Expected options.clip.width to be greater than 0"
+                )
+            if ch <= 0:
+                raise ProtocolException(
+                    "Expected options.clip.height to be greater than 0"
+                )
         # ⛔ `clip` IS MANDATORY, whatever it looks like. The declaration
         # does not wrap it in `Optional`, so leaving it out is rejected exactly
         # like sending it as null: `Object "<root>.clip" is undefined, but has
@@ -5102,11 +7744,21 @@ class PageDispatcher(Dispatcher):
         # documents it in page coordinates, which is what the engine wants, so
         # there is nothing to translate.
         deadline = Deadline(self.frame._timeout(params))
-        clip = params.get("clip")
-        if not clip:
+        document_clip = bool(params.get("_document_clip"))
+        if isinstance(self.injected, InjectedScript):
+            try:
+                self.injected.evaluate(
+                    self.frame.frame_id,
+                    "() => document.fonts ? document.fonts.ready.then(() => true) : true",
+                    timeout=deadline.left(),
+                )
+            except Exception:
+                pass
+        clip = raw_clip
+        if not clip or not document_clip:
             if deadline.passed():
                 raise TimeoutError(
-                    "Timeout %dms exceeded taking screenshot"
+                    "Timeout %dms exceeded. Taking screenshot"
                     % round((deadline.seconds or 0) * 1000))
             box = self.injected.evaluate(
                 self.frame.frame_id,
@@ -5122,14 +7774,65 @@ class PageDispatcher(Dispatcher):
             # A page that cannot be measured still gets photographed, at the
             # size the caller most likely has. Failing here would turn an
             # unusual page into no screenshot at all.
-            box = box or {"x": 0, "y": 0, "width": 1280, "height": 720,
-                          "fullWidth": 1280, "fullHeight": 720}
-            if params.get("fullPage"):
-                clip = {"x": 0, "y": 0,
-                        "width": box["fullWidth"], "height": box["fullHeight"]}
+            if not box:
+                fb = self.planning_viewport() if hasattr(self, "viewport_unpinned") else None
+                if not fb:
+                    fallback_fn = getattr(
+                        getattr(getattr(self, "context", None), "browser", None),
+                        "default_viewport_fallback",
+                        None,
+                    )
+                    fb = fallback_fn() if callable(fallback_fn) else {"width": 1280, "height": 720}
+                box = {
+                    "x": 0,
+                    "y": 0,
+                    "width": fb["width"],
+                    "height": fb["height"],
+                    "fullWidth": fb["width"],
+                    "fullHeight": fb["height"],
+                }
+            if not clip:
+                if params.get("fullPage"):
+                    clip = {"x": 0, "y": 0,
+                            "width": box["fullWidth"], "height": box["fullHeight"]}
+                else:
+                    clip = {"x": box["x"], "y": box["y"],
+                            "width": box["width"], "height": box["height"]}
             else:
-                clip = {"x": box["x"], "y": box["y"],
-                        "width": box["width"], "height": box["height"]}
+                if params.get("fullPage"):
+                    has_bounds = (
+                        isinstance(box, dict)
+                        and "fullWidth" in box
+                        and "fullHeight" in box
+                    )
+                    bx1, by1 = 0, 0
+                    bx2 = box["fullWidth"] if has_bounds else 0
+                    by2 = box["fullHeight"] if has_bounds else 0
+                else:
+                    has_bounds = (
+                        isinstance(box, dict)
+                        and "width" in box
+                        and "height" in box
+                    )
+                    bx1 = box.get("x", 0) if has_bounds else 0
+                    by1 = box.get("y", 0) if has_bounds else 0
+                    bx2 = bx1 + box["width"] if has_bounds else 0
+                    by2 = by1 + box["height"] if has_bounds else 0
+                if has_bounds:
+                    cx1 = max(bx1, clip["x"])
+                    cy1 = max(by1, clip["y"])
+                    cx2 = min(bx2, clip["x"] + clip["width"])
+                    cy2 = min(by2, clip["y"] + clip["height"])
+                    if cx2 <= cx1 or cy2 <= cy1:
+                        raise ProtocolException(
+                            "Clipped area is either empty or outside the resulting image"
+                        )
+                    clip = {
+                        "x": cx1,
+                        "y": cy1,
+                        "width": cx2 - cx1,
+                        "height": cy2 - cy1,
+                    }
         masks = params.get("mask") or []
         mask_id: Optional[str] = None
         if masks:
@@ -5138,7 +7841,7 @@ class PageDispatcher(Dispatcher):
         try:
             if deadline.passed():
                 raise TimeoutError(
-                    "Timeout %dms exceeded taking screenshot"
+                    "Timeout %dms exceeded. Taking screenshot"
                     % round((deadline.seconds or 0) * 1000))
             result = self.send("Page.screenshot", only_set({
                 "mimeType": "image/jpeg" if params.get("type") == "jpeg"
@@ -5170,22 +7873,51 @@ class PageDispatcher(Dispatcher):
     def op_add_style_tag(self, params: Dict) -> Any:
         return self.frame.op_add_style_tag(params)
 
+    def _drain_conn_events(self) -> None:
+        ctx = getattr(self, "context", None)
+        browser = getattr(ctx, "browser", None)
+        conn = getattr(browser, "conn", None)
+        drain = getattr(conn, "_drain_event_barrier", None)
+        if callable(drain):
+            drain(timeout=2.0)
+
     def op_console_messages(self, params: Dict) -> Any:
-        return {
-            "messages": [
-                {k: v for k, v in entry.items() if k != "page"}
-                for entry in list(self._console_log)
-            ]
-        }
+        self._drain_conn_events()
+        flt = params.get("filter") or "since-navigation"
+        cur_gen = getattr(self, "_nav_gen", 0)
+        out: List[Dict[str, Any]] = []
+        for item in list(self._console_log):
+            if isinstance(item, tuple) and len(item) == 2:
+                gen, entry = item
+            else:
+                gen, entry = cur_gen, item
+            if flt != "all" and gen != cur_gen:
+                continue
+            out.append({k: v for k, v in entry.items() if k != "page"})
+        return {"messages": out}
 
     def op_page_errors(self, params: Dict) -> Any:
-        return {"errors": [entry["error"] for entry in list(self._error_log)]}
+        self._drain_conn_events()
+        flt = params.get("filter") or "since-navigation"
+        cur_gen = getattr(self, "_nav_gen", 0)
+        out: List[Any] = []
+        for item in list(self._error_log):
+            if isinstance(item, tuple) and len(item) == 2:
+                gen, entry = item
+            else:
+                gen, entry = cur_gen, item
+            if flt != "all" and gen != cur_gen:
+                continue
+            out.append(entry["error"])
+        return {"errors": out}
 
     def op_clear_console_messages(self, params: Dict) -> Any:
+        self._drain_conn_events()
         self._console_log.clear()
         return None
 
     def op_clear_page_errors(self, params: Dict) -> Any:
+        self._drain_conn_events()
         self._error_log.clear()
         return None
 
@@ -5285,7 +8017,7 @@ class PageDispatcher(Dispatcher):
         `beforeunload` dialog. Answering it is the CALLER's job through the
         dialog event, so this must not close the page itself - doing that
         would dismiss the very dialog the option exists to raise."""
-        self.injected.evaluate_in_caller(self.frame.frame_id, "window.close()")
+        self.send("Page.close", {"runBeforeUnload": True}, timeout=None)
         return None
 
     def op_touchscreen_tap(self, params: Dict) -> Any:
@@ -5293,6 +8025,9 @@ class PageDispatcher(Dispatcher):
         is worth knowing: with touch off the event goes out and the page has no
         `ontouchstart` to listen with, so the call SUCCEEDS and does nothing.
         Touch is turned on at context creation with `hasTouch`."""
+        _refuse_tap_if_no_touch_hardware(
+            getattr(getattr(self, "context", None), "browser", None)
+        )
         self.send("Page.dispatchTapEvent",
                   {"x": params["x"], "y": params["y"],
                    "modifiers": self.keyboard.modifier_mask()})
@@ -5307,6 +8042,14 @@ class PageDispatcher(Dispatcher):
         (a site can see it, which is what the caller asked for, and nothing else: see `_bindings`). The engine installs it
         in every document of the page, present and future, in every process the frames live in."""
         name = params["name"]
+        if name in self._exposed:
+            raise ProtocolException(
+                f'Function "{name}" has been already registered'
+            )
+        if name in getattr(self.context, "_exposed", {}):
+            raise ProtocolException(
+                f'Function "{name}" has been already registered in the browser context'
+            )
         native = self.context.binding_native(name)
         self.context.require_binding_engine()
         self._exposed[name] = native
@@ -5519,6 +8262,17 @@ class PageDispatcher(Dispatcher):
     def op_noop(self, params: Dict) -> Any:
         return None
 
+    def _effective_close_reason(self) -> Optional[str]:
+        if getattr(self, "_close_reason", None):
+            return self._close_reason
+        ctx = getattr(self, "context", None)
+        if getattr(ctx, "_close_reason", None):
+            return ctx._close_reason
+        browser = getattr(ctx, "browser", None)
+        if getattr(browser, "_close_reason", None):
+            return browser._close_reason
+        return None
+
     def op_close(self, params: Dict) -> Any:
         """Close THIS page, and only this page.
 
@@ -5530,6 +8284,8 @@ class PageDispatcher(Dispatcher):
         earlier version did the second thing always, and it looked correct
         because the tests open one page per context.
         """
+        if params.get("reason"):
+            self._close_reason = str(params["reason"])
         try:
             self.conn.send(
                 "Page.close", {"runBeforeUnload": False},
@@ -5562,6 +8318,7 @@ class PageDispatcher(Dispatcher):
             if self._announced_closed:
                 return
             self._announced_closed = True
+            self._end_inflight_requests()
             # ⛔ THE UNSUBSCRIBE AND THE REGISTRIES HANG OFF THE SAME ONCE-GUARD
             # AS THE EVENT, on purpose. Every way a page can end funnels
             # through here, so this is the one place that knows a page is over;
@@ -5577,11 +8334,13 @@ class PageDispatcher(Dispatcher):
                 self._detach_listeners()
             # ⛔ `close` and `__dispose__` are emitted atomically under `Server._lock`
             # so no sibling event can land between them.
-            self.emit_and_dispose("close")
+            close_reason = "Page crashed" if self._crashed else None
+            self.emit_and_dispose("close", close_reason=close_reason)
 
     def released(self) -> None:
         """Idempotent cleanup when disposed via an ancestor cascade (bypassing `announce_closed`)."""
         self._announced_closed = True
+        self._end_inflight_requests()
         if self._resources_released:
             return
         self._resources_released = True
@@ -5593,6 +8352,16 @@ class PageDispatcher(Dispatcher):
             self._detach_listeners()
         except Exception:
             pass
+
+    def _end_inflight_requests(self) -> None:
+        requests = getattr(self, "_requests", None)
+        if not requests:
+            return
+        for req in list(requests.values()):
+            try:
+                req.mark_ended()
+            except Exception:
+                pass
         # ⛔ `close` FIRST, THEN `__dispose__`, which is the order the driver
         # uses and not a preference: the client resolves the close on the
         # event, and an object disposed before it is announced is one the
@@ -5793,6 +8562,17 @@ class ArtifactDispatcher(Dispatcher):
         "cancel": "op_cancel",
         "delete": "op_delete",
     }
+    _LATER_METHODS = frozenset((
+        "pathAfterFinished",
+        "saveAs",
+        "saveAsStream",
+        "stream",
+        "failure",
+        "delete",
+    ))
+
+    def answers_later(self, method: str, params: Dict) -> bool:
+        return method in self._LATER_METHODS
 
     def __init__(self, server, parent: "BrowserContextDispatcher", uuid: str,
                  path: str) -> None:
@@ -5800,6 +8580,7 @@ class ArtifactDispatcher(Dispatcher):
         self.path = path
         self.finished = threading.Event()
         self.error: Optional[str] = None
+        self._file_lock = threading.Lock()
         super().__init__(server, parent, {"absolutePath": path})
 
     def report_finished(self, error: Optional[str]) -> None:
@@ -5808,21 +8589,63 @@ class ArtifactDispatcher(Dispatcher):
         self.error = error
         self.finished.set()
 
+    def _unlink_files(self) -> None:
+        lock = getattr(self, "_file_lock", None)
+        cm = lock if lock is not None else contextlib.nullcontext()
+        with cm:
+            for candidate in (self.path, self.path + ".crdownload"):
+                if not candidate:
+                    continue
+                try:
+                    os.remove(candidate)
+                except OSError:
+                    pass
+
+    def _is_closed_or_stopping(self) -> bool:
+        shutdown_ev = getattr(getattr(self, "server", None), "_shutdown_event", None)
+        return bool(
+            self.disposed
+            or getattr(self.parent, "is_closing_or_closed", False)
+            or (shutdown_ev is not None and shutdown_ev.is_set())
+        )
+
     def released(self) -> None:
         """⛔ THE BROWSER'S INDEX BY UUID LET GO TOO: it kept every download of
         every context for the life of the browser, the path and the Event
         with it. Any in-flight failure()/waiter is also woken with 'canceled' so
-        closing a context mid-download never wedges a transport worker thread."""
-        self.parent.browser._artifacts.pop(self.uuid, None)
+        closing a context mid-download never wedges a transport worker thread,
+        and any downloaded temporary file on disk is removed."""
+        browser = getattr(self.parent, "browser", None)
+        if browser is not None:
+            browser._artifacts.pop(self.uuid, None)
         if not self.finished.is_set():
+            conn = getattr(browser, "conn", None) if browser is not None else None
+            if conn is not None:
+                try:
+                    conn.send(
+                        "Browser.cancelDownload",
+                        {"uuid": self.uuid},
+                        timeout=2.0,
+                    )
+                except Exception:
+                    pass
             self.report_finished("canceled")
+        self._unlink_files()
 
     def _wait(self) -> None:
+        if self._is_closed_or_stopping():
+            raise juggler.TargetClosedError(
+                "Target page, context or browser has been closed"
+            )
         while not self.finished.wait(0.2):
-            if self.disposed:
-                raise ProtocolException("Target page, context or browser has been closed")
-        if self.disposed:
-            raise ProtocolException("Target page, context or browser has been closed")
+            if self._is_closed_or_stopping():
+                raise juggler.TargetClosedError(
+                    "Target page, context or browser has been closed"
+                )
+        if self._is_closed_or_stopping():
+            raise juggler.TargetClosedError(
+                "Target page, context or browser has been closed"
+            )
         if self.error:
             raise ProtocolException(self.error)
 
@@ -5835,33 +8658,79 @@ class ArtifactDispatcher(Dispatcher):
         import shutil
         target = params["path"]
         os.makedirs(os.path.dirname(os.path.abspath(target)), exist_ok=True)
-        shutil.copyfile(self.path, target)
+        lock = getattr(self, "_file_lock", None)
+        cm = lock if lock is not None else contextlib.nullcontext()
+        with cm:
+            if self._is_closed_or_stopping():
+                raise juggler.TargetClosedError(
+                    "Target page, context or browser has been closed"
+                )
+            shutil.copyfile(self.path, target)
         return None
 
     def op_save_as_stream(self, params: Dict) -> Any:
         self._wait()
-        return {"stream": StreamDispatcher(self.server, self, self.path).channel}
+        lock = getattr(self, "_file_lock", None)
+        cm = lock if lock is not None else contextlib.nullcontext()
+        with cm:
+            if self._is_closed_or_stopping():
+                raise juggler.TargetClosedError(
+                    "Target page, context or browser has been closed"
+                )
+            stream = StreamDispatcher(self.server, self, self.path)
+            if stream.disposed:
+                stream.released()
+                raise juggler.TargetClosedError(
+                    "Target page, context or browser has been closed"
+                )
+            return {"stream": stream.channel}
 
     def op_stream(self, params: Dict) -> Any:
         return self.op_save_as_stream(params)
 
     def op_failure(self, params: Dict) -> Any:
-        self.finished.wait()
+        if self._is_closed_or_stopping():
+            raise juggler.TargetClosedError(
+                "Target page, context or browser has been closed"
+            )
+        shutdown_ev = getattr(getattr(self, "server", None), "_shutdown_event", None)
+        while not self.finished.wait(0.2):
+            if self.disposed or (shutdown_ev is not None and shutdown_ev.is_set()):
+                if self.finished.is_set() and self.error is not None:
+                    return {"error": self.error}
+                raise juggler.TargetClosedError(
+                    "Target page, context or browser has been closed"
+                )
+        if self.error is not None:
+            return {"error": self.error}
+        if self._is_closed_or_stopping():
+            raise juggler.TargetClosedError(
+                "Target page, context or browser has been closed"
+            )
         return {"error": self.error}
 
     def op_cancel(self, params: Dict) -> Any:
+        if self._is_closed_or_stopping():
+            raise juggler.TargetClosedError(
+                "Target page, context or browser has been closed"
+            )
         if not self.finished.is_set():
             self.parent.browser.conn.send("Browser.cancelDownload",
                                           {"uuid": self.uuid}, timeout=None)
         return None
 
     def op_delete(self, params: Dict) -> Any:
+        if self._is_closed_or_stopping():
+            raise juggler.TargetClosedError(
+                "Target page, context or browser has been closed"
+            )
         self.op_cancel(params)
         self.finished.wait(10)
-        try:
-            os.remove(self.path)
-        except OSError:
-            pass
+        if self._is_closed_or_stopping():
+            raise juggler.TargetClosedError(
+                "Target page, context or browser has been closed"
+            )
+        self._unlink_files()
         return None
 
 
@@ -5887,7 +8756,12 @@ class BrowserContextDispatcher(Dispatcher):
         "setNetworkInterceptionPatterns": "op_set_interception",
         "setWebSocketInterceptionPatterns": "op_set_ws_interception",
         "createTempFiles": "op_create_temp_files",
+        "registerSelectorEngine": "op_register_selector_engine",
     }
+    _LATER_METHODS = frozenset(("newPage", "storageState", "setStorageState"))
+
+    def answers_later(self, method: str, params: Dict) -> bool:
+        return method in self._LATER_METHODS
 
     _closing = False
 
@@ -5898,10 +8772,17 @@ class BrowserContextDispatcher(Dispatcher):
         self._closing = False
         self._closing_thread: Optional[int] = None
         self._closed_event = threading.Event()
+        self._close_reason: Optional[str] = None
         #: The folders of this context's `createTempFiles` calls, removed when it ends (`released`).
         self._upload_folders: List[str] = []
         self._upload_folders_lock = threading.Lock()
         self.options = options
+        self._explicit_timezone: Optional[bool] = None
+        self._explicit_locale: Optional[bool] = None
+        self._explicit_geolocation: Optional[bool] = None
+        self._sent_timezone_override: bool = False
+        self._sent_locale_override: bool = False
+        self._sent_geolocation_override: bool = False
         #: `None` is the DEFAULT context - userContextId 0, the one whose
         #: cookies and storage are the profile's. It is what a persistent
         #: launch hands back; every other context is a Juggler container.
@@ -5940,13 +8821,86 @@ class BrowserContextDispatcher(Dispatcher):
                 self.adopt(child)
         self.pages: List[PageDispatcher] = []
         self.intercepting = False
+        #: Canonical HTTP(S) origins visited or restored in this context.
+        self._origins: set[str] = set()
+        self._origins_lock = threading.Lock()
+        init_storage = options.get("storageState") if isinstance(options, dict) else None
+        if isinstance(init_storage, dict):
+            for entry in init_storage.get("origins") or ():
+                if isinstance(entry, dict):
+                    self._record_origin(entry.get("origin"))
         #: The caller's context-level init scripts, in order. The engine's
         #: command replaces the list, so the accumulation lives here.
         self._init_scripts: List[str] = []
+        self._init_scripts_lock = threading.RLock()
+        self._init_scripts_suppressed = 0
+        self._offline = bool(options.get("offline")) if isinstance(options, dict) else False
+        self._offline_lock = threading.RLock()
+        self._scratch_lock = threading.RLock()
         #: `context.expose_binding` names -> the engine's native name for each (see `binding_native`).
         self._exposed: Dict[str, str] = {}
         self._native_names: Dict[str, str] = {}
         self._transport_lock = threading.Lock()
+
+    def _record_origin(self, url: Optional[str]) -> Optional[str]:
+        origin = _origin_of(url)
+        if origin is None:
+            return None
+        origins = getattr(self, "_origins", None)
+        if origins is None:
+            return origin
+        lock = getattr(self, "_origins_lock", None)
+        if lock is not None:
+            with lock:
+                origins.add(origin)
+        else:
+            origins.add(origin)
+        return origin
+
+    def _live_frames_by_origin(
+        self,
+    ) -> Dict[str, List[Tuple["PageDispatcher", "FrameDispatcher"]]]:
+        browser = getattr(self, "browser", None)
+        tlock = getattr(browser, "_targets_lock", None)
+        if tlock is not None:
+            with tlock:
+                pages = list(getattr(self, "pages", ()))
+        else:
+            pages = list(getattr(self, "pages", ()))
+        by_origin: Dict[str, List[Tuple["PageDispatcher", "FrameDispatcher"]]] = {}
+        for page in pages:
+            if (
+                getattr(page, "disposed", False)
+                or getattr(page, "_announced_closed", False)
+                or getattr(page, "_crashed", False)
+            ):
+                continue
+            frames: List[Any] = []
+            main_frame = getattr(page, "frame", None)
+            if main_frame is not None:
+                frames.append(main_frame)
+            flock = getattr(page, "_frames_lock", None)
+            raw_children = getattr(page, "_frames", None) or {}
+            if flock is not None:
+                with flock:
+                    children = list(raw_children.values())
+            else:
+                children = list(raw_children.values())
+            for child in children:
+                if child is not main_frame:
+                    frames.append(child)
+            lifecycle = getattr(page, "lifecycle", None)
+            for frame in frames:
+                if getattr(frame, "disposed", False) or getattr(frame, "detached", False):
+                    continue
+                url = getattr(frame, "url", "") or ""
+                if not url and lifecycle is not None:
+                    known = lifecycle.frame(getattr(frame, "frame_id", ""))
+                    url = getattr(known, "url", "") or ""
+                origin = _origin_of(url)
+                if origin is not None:
+                    by_origin.setdefault(origin, []).append((page, frame))
+        return by_origin
 
     @property
     def conn(self) -> "juggler.Connection":
@@ -5983,6 +8937,15 @@ class BrowserContextDispatcher(Dispatcher):
         present and future. The engine installs it in every document of every page, in every process (see
         `_bindings`); one registration, no init script, nothing run by this server in the documents."""
         name = params["name"]
+        if name in self._exposed:
+            raise ProtocolException(
+                f'Function "{name}" has been already registered'
+            )
+        for p in list(getattr(self, "pages", ())):
+            if name in getattr(p, "_exposed", {}):
+                raise ProtocolException(
+                    f'Function "{name}" has been already registered in one of the pages'
+                )
         native = self.binding_native(name)
         self.require_binding_engine()
         self._exposed[name] = native
@@ -6011,6 +8974,17 @@ class BrowserContextDispatcher(Dispatcher):
         if forget is not None:
             forget(self.context_id)
         self._remove_upload_folders()
+        self._remove_downloads_dir()
+
+    def _remove_downloads_dir(self) -> None:
+        root = getattr(self.browser, "_downloads_root", None)
+        if not root:
+            return
+        import shutil
+        shutil.rmtree(
+            os.path.join(root, self.context_id or "default"),
+            ignore_errors=True,
+        )
 
     def op_create_temp_files(self, params: Dict) -> Any:
         """The streams a client on a remote connection copies its files into (`set_input_files` with a path, over `connect`).
@@ -6090,39 +9064,62 @@ class BrowserContextDispatcher(Dispatcher):
         test that adds the script before opening a page, which is most of them.
         """
         source = params.get("source") or ""
-        self._init_scripts.append(source)
-        self._browser_send("Browser.setInitScripts",
-                           {"scripts": [{"script": s}
-                                        for s in self._init_scripts]})
+        lock = getattr(self, "_init_scripts_lock", None)
+        cm = lock if lock is not None else contextlib.nullcontext()
+        with cm:
+            self._init_scripts.append(source)
+            if getattr(self, "_init_scripts_suppressed", 0) == 0:
+                self._browser_send("Browser.setInitScripts",
+                                   {"scripts": [{"script": s}
+                                                for s in self._init_scripts]})
         handle = DisposableDispatcher(self.server, self,
                                       lambda: self._remove_init_script(source))
         return {"disposable": handle.channel}
 
     def _remove_init_script(self, source: str) -> None:
         """Undo one context-level init script, on both sides it was added to."""
-        if source in self._init_scripts:
-            self._init_scripts.remove(source)
-        self._browser_send("Browser.setInitScripts",
-                           {"scripts": [{"script": s}
-                                        for s in self._init_scripts]})
+        lock = getattr(self, "_init_scripts_lock", None)
+        cm = lock if lock is not None else contextlib.nullcontext()
+        with cm:
+            if source in self._init_scripts:
+                self._init_scripts.remove(source)
+            if getattr(self, "_init_scripts_suppressed", 0) == 0:
+                self._browser_send("Browser.setInitScripts",
+                                   {"scripts": [{"script": s}
+                                                for s in self._init_scripts]})
 
     def op_set_storage_state(self, params: Dict) -> Any:
-        """⛔ COOKIES ONLY, and it refuses the rest rather than dropping it.
-        A storage state carries cookies AND per-origin localStorage; writing
-        the cookies and silently ignoring the origins would restore half a
-        session and look like it worked, which is worse than saying no - the
-        caller would debug the site instead of the tool.
-        """
+        """Restore cookies and per-origin `localStorage` into this context."""
         state = params.get("storageState") or {}
-        if state.get("origins"):
-            raise ProtocolException(
-                "set_storage_state() with per-origin localStorage is not "
-                "implemented: restoring only the cookies would look like it "
-                "worked and leave half the session missing. Use "
-                "page.evaluate on each origin, or open an issue")
-        cookies = state.get("cookies") or []
+        _validate_storage_state(state)
+        cookies = _prepare_cookies_for_engine(
+            state.get("cookies") or [],
+            browser_name=self.browser.browser_name,
+        )
         if cookies:
             self._browser_send("Browser.setCookies", {"cookies": cookies})
+        origin_items = _normalize_storage_origins(state.get("origins"))
+        if origin_items:
+            live_by_origin = self._live_frames_by_origin()
+            unopen: List[Tuple[str, List[Tuple[str, str]]]] = []
+            for origin, items in origin_items:
+                self._record_origin(origin)
+                js = _write_local_storage_js(items)
+                wrote = False
+                for page, frame in live_by_origin.get(origin, ()):
+                    try:
+                        self.browser._eval_local_storage(
+                            page.injected,
+                            frame.frame_id, js, timeout=10.0
+                        )
+                        wrote = True
+                        break
+                    except Exception:
+                        continue
+                if not wrote:
+                    unopen.append((origin, items))
+            if unopen:
+                self.browser._restore_storage_state_origins(self.context_id, unopen)
         return None
 
     def op_set_interception(self, params: Dict) -> Any:
@@ -6151,9 +9148,8 @@ class BrowserContextDispatcher(Dispatcher):
 
     def op_set_ws_interception(self, params: Dict) -> Any:
         raise ProtocolException(
-            "WebSocket routing is not implemented: Juggler reports websocket "
-            "frames but has no command to hold or rewrite one, so a route that "
-            "appeared to work would silently pass everything through")
+            perimeter.refusal("setWebSocketInterceptionPatterns")
+        )
 
     def op_noop(self, params: Dict) -> Any:
         return None
@@ -6235,8 +9231,12 @@ class BrowserContextDispatcher(Dispatcher):
         milliseconds. Playwright's client already speaks that convention, so
         the cookies pass through unchanged - but a translation added here
         "helpfully" would silently expire every session cookie in 1970."""
+        prepared = _prepare_cookies_for_engine(
+            params.get("cookies") or [],
+            browser_name=self.browser.browser_name,
+        )
         self._browser_send("Browser.setCookies",
-                           {"cookies": params.get("cookies") or []})
+                           {"cookies": prepared})
         return None
 
     def _normalize_cookies(self, cookies: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -6263,26 +9263,91 @@ class BrowserContextDispatcher(Dispatcher):
         return {"cookies": cookies}
 
     def op_clear_cookies(self, params: Dict) -> Any:
-        # ⛔ Juggler clears the WHOLE context: it takes no filter. Playwright's
-        # client can ask for a subset, and pretending to honour that by
-        # clearing everything would be worse than refusing - so the filtered
-        # form is refused and the unfiltered one works.
-        if any(
-            params.get(k)
-            for k in (
-                "name",
-                "nameRegexSource",
-                "domain",
-                "domainRegexSource",
-                "path",
-                "pathRegexSource",
+        filter_keys = (
+            "name",
+            "nameRegexSource",
+            "domain",
+            "domainRegexSource",
+            "path",
+            "pathRegexSource",
+        )
+        has_filter = any(k in params and params[k] is not None for k in filter_keys)
+        if not has_filter:
+            self._browser_send("Browser.clearCookies", {})
+            return None
+
+        def _compile_re(source: Optional[str], flags_str: Optional[str]) -> Optional[re.Pattern]:
+            if source is None:
+                return None
+            flags = 0
+            for ch in flags_str or "":
+                if ch == "i":
+                    flags |= re.IGNORECASE
+                elif ch == "m":
+                    flags |= re.MULTILINE
+                elif ch == "s":
+                    flags |= re.DOTALL
+            return re.compile(source, flags)
+
+        name_exact = params["name"] if "name" in params and params["name"] is not None else None
+        domain_exact = params["domain"] if "domain" in params and params["domain"] is not None else None
+        path_exact = params["path"] if "path" in params and params["path"] is not None else None
+        name_re = _compile_re(params.get("nameRegexSource"), params.get("nameRegexFlags"))
+        domain_re = _compile_re(params.get("domainRegexSource"), params.get("domainRegexFlags"))
+        path_re = _compile_re(params.get("pathRegexSource"), params.get("pathRegexFlags"))
+
+        result = self._browser_send("Browser.getCookies", {}) or {}
+        cookies = result.get("cookies") or []
+        browser_name = getattr(getattr(self, "browser", None), "browser_name", "firefox")
+        past_expires = 1 if browser_name == "chromium" else 0
+        to_expire: List[Dict[str, Any]] = []
+        for c in cookies:
+            if not isinstance(c, dict):
+                continue
+            c_name = str(c.get("name") or "")
+            c_domain = str(c.get("domain") or "")
+            c_path = str(c.get("path") or "/")
+            if name_exact is not None and c_name != name_exact:
+                continue
+            if name_re is not None and not name_re.search(c_name):
+                continue
+            if domain_exact is not None:
+                if c_domain != domain_exact and not (
+                    not domain_exact.startswith(".") and c_domain == "." + domain_exact
+                ):
+                    continue
+            if domain_re is not None and not domain_re.search(c_domain):
+                continue
+            if path_exact is not None and c_path != path_exact:
+                continue
+            if path_re is not None and not path_re.search(c_path):
+                continue
+            c_value = str(c.get("value") or "")
+            if c_name == "" and c_value == "":
+                c_value = "x"
+            expired: Dict[str, Any] = {
+                "name": c_name,
+                "value": c_value,
+                "domain": c_domain,
+                "path": c_path,
+                "expires": past_expires,
+                "httpOnly": bool(c.get("httpOnly")),
+                "secure": bool(c.get("secure")),
+            }
+            same_site = c.get("sameSite")
+            if same_site in ("Strict", "Lax", "None"):
+                if same_site != "None" or expired["secure"] or browser_name == "chromium":
+                    expired["sameSite"] = same_site
+            if c.get("partitionKey"):
+                expired["partitionKey"] = c["partitionKey"]
+            if "_crHasCrossSiteAncestor" in c:
+                expired["_crHasCrossSiteAncestor"] = bool(c["_crHasCrossSiteAncestor"])
+            to_expire.append(expired)
+        if to_expire:
+            self._browser_send(
+                "Browser.setCookies",
+                {"cookies": to_expire},
             )
-        ):
-            raise ProtocolException(
-                "clear_cookies() with a filter is not supported: the engine "
-                "command clears the whole context, and quietly clearing more "
-                "than asked is worse than refusing")
-        self._browser_send("Browser.clearCookies", {})
         return None
 
     def op_grant_permissions(self, params: Dict) -> Any:
@@ -6301,8 +9366,19 @@ class BrowserContextDispatcher(Dispatcher):
         """⛔ NULL clears the override, and that is not the same as sending
         zeroes: latitude 0 longitude 0 is a real place in the Atlantic, and a
         page that reads it gets a fix instead of a refusal."""
+        geo = params.get("geolocation")
+        if geo is not None:
+            _validate_geolocation(geo)
         self._browser_send("Browser.setGeolocationOverride",
-                           {"geolocation": params.get("geolocation")})
+                           {"geolocation": geo})
+        self._explicit_geolocation = True
+        self._inherits_session_geolocation = False
+        self._sent_geolocation_override = geo is not None
+        if isinstance(self.options, dict):
+            self.options["geolocation"] = dict(geo) if isinstance(geo, dict) else None
+        conn = getattr(self.browser, "conn", None)
+        if hasattr(conn, "set_context_explicit_overrides"):
+            conn.set_context_explicit_overrides(self.context_id, geolocation=True)
         return None
 
     def op_set_offline(self, params: Dict) -> Any:
@@ -6314,14 +9390,29 @@ class BrowserContextDispatcher(Dispatcher):
         (fixed in firefox_antidetect_patch 3087f02c56), so an offline context
         told the page `navigator.onLine === false` and still loaded every
         request. With the engine fixed, refusing it only breaks callers."""
-        self._browser_send("Browser.setOnlineOverride",
-                           {"override": "offline" if params.get("offline") else None})
+        offline = bool(params.get("offline"))
+        lock = getattr(self, "_offline_lock", None)
+        cm = lock if lock is not None else contextlib.nullcontext()
+        with cm:
+            self._offline = offline
+            self._browser_send("Browser.setOnlineOverride",
+                               {"override": "offline" if offline else None})
         return None
 
     def op_set_extra_headers(self, params: Dict) -> Any:
+        headers = list(params.get("headers") or [])
+        self._browser_send("Browser.setExtraHTTPHeaders", {"headers": headers})
+        if isinstance(self.options, dict):
+            self.options["extraHTTPHeaders"] = headers
+        return None
+
+    def op_register_selector_engine(self, params: Dict) -> Any:
+        """Refused: custom selector engines are fixed when the injected script is built."""
         raise ProtocolException(
-            "set_extra_http_headers() is not wired yet: it needs request "
-            "interception, which is the network group")
+            "selectors.register() / registerSelectorEngine is not supported by "
+            "invisible-playwright: custom selector engines are fixed when the "
+            "injected script is built"
+        )
 
     def op_set_http_credentials(self, params: Dict) -> Any:
         raw = (params.get("httpCredentials") if "httpCredentials" in params
@@ -6331,15 +9422,86 @@ class BrowserContextDispatcher(Dispatcher):
         return None
 
     def op_storage_state(self, params: Dict) -> Any:
-        """⛔ COOKIES ONLY, and it says so. Upstream also collects localStorage
-        per origin by evaluating in every page; returning just the cookies with
-        an empty origins list would look complete and silently lose half the
-        state a caller is trying to save."""
+        """Export cookies and per-origin `localStorage` across live and
+        previously visited/restored origins (Playwright spec: only origins
+        with non-empty `localStorage` are included)."""
+        _validate_storage_state(
+            None,
+            indexed_db=params.get("indexedDB"),
+            opfs=params.get("opfs"),
+            credentials=params.get("credentials"),
+        )
         result = self._browser_send("Browser.getCookies", {}) or {}
         cookies = self._normalize_cookies(result.get("cookies") or [])
-        return {"cookies": cookies, "origins": []}
+        live_by_origin = self._live_frames_by_origin()
+        lock = getattr(self, "_origins_lock", None)
+        origins_set = getattr(self, "_origins", None)
+        if origins_set is not None:
+            if lock is not None:
+                with lock:
+                    tracked = set(origins_set)
+            else:
+                tracked = set(origins_set)
+        else:
+            tracked = set()
+        all_origins = sorted(tracked | set(live_by_origin.keys()))
+        collected: Dict[str, List[Dict[str, str]]] = {}
+        scratch_origins: List[str] = []
+        for origin in all_origins:
+            read_ok = False
+            for page, frame in live_by_origin.get(origin, ()):
+                try:
+                    raw = self.browser._eval_local_storage(
+                        page.injected,
+                        frame.frame_id, _READ_LOCAL_STORAGE_JS, timeout=10.0
+                    )
+                except Exception:
+                    continue
+                if isinstance(raw, list):
+                    items = [
+                        {"name": str(it["name"]), "value": str(it["value"])}
+                        for it in raw
+                        if isinstance(it, dict) and "name" in it and "value" in it
+                    ]
+                    if items:
+                        collected[origin] = items
+                    read_ok = True
+                    break
+            if not read_ok:
+                scratch_origins.append(origin)
+        if scratch_origins:
+            def _read_scratch(
+                lifecycle: Lifecycle, injected: InjectedScript, frame_id: str
+            ) -> None:
+                for origin in scratch_origins:
+                    raw = self.browser._eval_scratch_origin(
+                        lifecycle,
+                        injected,
+                        frame_id,
+                        origin,
+                        _read_local_storage_for_origin_js(origin),
+                        timeout=30.0,
+                    )
+                    if isinstance(raw, list):
+                        items = [
+                            {"name": str(it["name"]), "value": str(it["value"])}
+                            for it in raw
+                            if isinstance(it, dict) and "name" in it and "value" in it
+                        ]
+                        if items:
+                            collected[origin] = items
+
+            self.browser._with_scratch_page(self.context_id, _read_scratch)
+        origins_out = [
+            {"origin": origin, "localStorage": collected[origin]}
+            for origin in sorted(collected)
+            if collected[origin]
+        ]
+        return {"cookies": cookies, "origins": origins_out}
 
     def op_close(self, params: Dict) -> Any:
+        if params.get("reason"):
+            self._close_reason = str(params["reason"])
         with self._close_lock:
             if self._closing or self.disposed:
                 already_closing = True
@@ -6357,6 +9519,19 @@ class BrowserContextDispatcher(Dispatcher):
             # Wake any pending adoptions / newPage / session_for waiters BEFORE
             # sending Browser.removeBrowserContext so nothing stalls for 60s.
             self.browser.end_waits_of(self)
+            # Cancel unfinished downloads owned by this context before removing
+            # the browser context so the engine releases file handles first.
+            for artifact in list(self.browser._artifacts.values()):
+                if artifact.parent is self and not artifact.finished.is_set():
+                    try:
+                        self.conn.send(
+                            "Browser.cancelDownload",
+                            {"uuid": artifact.uuid},
+                            timeout=2.0,
+                        )
+                    except Exception:
+                        pass
+                    artifact.report_finished("canceled")
             if self.context_id is not None:
                 try:
                     self.conn.send("Browser.removeBrowserContext",
@@ -6402,7 +9577,7 @@ NO_OVERRIDE_OPTIONS = ("colorScheme", "reducedMotion", "forcedColors", "contrast
 class BrowserDispatcher(Dispatcher):
     TYPE = "Browser"
     METHODS = {"newContext": "op_new_context", "close": "op_close",
-               "newPage": "op_new_page"}
+               "newPage": "op_new_page", "killForTests": "op_kill_for_tests"}
 
     def answers_later(self, method: str, params: Dict) -> bool:
         """A context given a SOCKS5 proxy waits for the final UDP verdict of that endpoint (the core measures it before the proxy is
@@ -6411,8 +9586,14 @@ class BrowserDispatcher(Dispatcher):
         its proxy is applied."""
         if method not in ("newContext", "newPage"):
             return False
+        storage_state = params.get("storageState")
+        if isinstance(storage_state, dict) and storage_state.get("origins"):
+            return True
         try:
-            return UdpExitCache.key(params.get("proxy")) is not None
+            raw_proxy = params.get("proxy")
+            if isinstance(raw_proxy, ProxyEndpoint):
+                return raw_proxy.type == "socks"
+            return UdpExitCache.key(raw_proxy) is not None
         except ValueError:
             return False              # a proxy that cannot be read is refused at once, by the command itself
 
@@ -6427,9 +9608,34 @@ class BrowserDispatcher(Dispatcher):
                  service_workers_enabled: bool = True,
                  layout: str = "us", pointer_draws: bool = False,
                  udp_stun_servers: Optional[list] = None,
-                 browser_name: str = "firefox") -> None:
+                 browser_name: str = "firefox",
+                 declared_screen: Optional[Tuple[int, int]] = None,
+                 declared_usable_viewport: Optional[Tuple[int, int]] = None,
+                 declared_max_touch_points: Optional[int] = None,
+                 persona_file: Optional[Any] = None,
+                 persona_snapshot: Optional[Dict[str, Any]] = None,
+                 on_persona_change: Optional[Callable[[Any], None]] = None) -> None:
         self.conn = conn
         self.browser_name = browser_name
+        self.declared_screen: Optional[Tuple[int, int]] = declared_screen
+        self.declared_usable_viewport: Optional[Tuple[int, int]] = declared_usable_viewport
+        self.declared_max_touch_points: Optional[int] = declared_max_touch_points
+        self._legacy_add_tag = False
+        self._persona_lock = threading.RLock()
+        self._persona_file: Optional[pathlib.Path] = (
+            pathlib.Path(persona_file) if persona_file else None
+        )
+        self._persona_snapshot: Optional[Dict[str, Any]] = (
+            dict(persona_snapshot) if isinstance(persona_snapshot, dict) else None
+        )
+        self._persona_on_change: Optional[Callable[[Any], None]] = on_persona_change
+        self._persona_last_error: Optional[str] = None
+        self._persona_stop = threading.Event()
+        self._persona_thread: Optional[threading.Thread] = None
+        self._persona_last_stat: Optional[Tuple[int, int, int]] = None
+        self._persona_last_read_parsed: bool = False
+        self._shutdown_wired: bool = False
+        self._close_reason: Optional[str] = None
         # ⛔ THE EVENTS OF A SESSION GO THROUGH A GATE. A new page is handed the events it missed (`replay`) by the thread that builds it,
         # while the engine's reader goes on delivering the live ones to the same subscribers: a popup's destination committed (live) in the
         # middle of the replay of its first events, and the replay then went on with older ones (the initial about:blank, the
@@ -6553,6 +9759,7 @@ class BrowserDispatcher(Dispatcher):
         #: a leak with no purpose, and replaying into it would deliver every
         #: event twice.
         self._live: set = set()
+        self._close_lock = threading.RLock()
         self._closing = False
         #: A page that never gets a `PageDispatcher` would otherwise buffer for
         #: the life of the browser. Enough to hold the burst that precedes a
@@ -6598,11 +9805,17 @@ class BrowserDispatcher(Dispatcher):
         #: and waits for the answer - but only while an answer is pending.
         self._unanswered: Dict[Optional[str], int] = {}
         self._answered_numbers: Dict[str, int] = {}
+        #: Internal scratch targets (e.g. localStorage read/restore) that must
+        #: never be adopted, announced, or counted as strays.
+        self._internal_targets: set[str] = set()
+        self._internal_targets_need_close: set[str] = set()
+        self._pending_internal_contexts: Dict[Optional[str], int] = {}
         #: Pages the site opened whose opener is not a page we know (a
         #: `noopener` window has no opener in the engine either): the rank of
         #: the last one, in a space of their own (`_behaviour.popup_number`).
         self._strays = 0
         self._pages_ready = threading.Condition(self._targets_lock)
+        self._internal_new_page_cv = self._pages_ready
         self._adopt_enabled = False
         # ⛔ THIS ONE RUNS FIRST NOW, WHERE THE CHAIN RAN IT LAST, and the
         # change is deliberate rather than incidental. A chain calls the most
@@ -6638,6 +9851,320 @@ class BrowserDispatcher(Dispatcher):
         # engine attached in between predates every context (see the note on
         # the target map): recorded for its session, never built into a page.
         self._adopt_enabled = True
+        if self._persona_file is not None:
+            self._start_persona_watcher()
+
+    def default_viewport_fallback(self) -> Dict[str, int]:
+        """Declared usable viewport for this persona, falling back to 1280x720 only when undeclared."""
+        usable = getattr(self, "declared_usable_viewport", None)
+        if usable is not None:
+            return {"width": int(usable[0]), "height": int(usable[1])}
+        screen = getattr(self, "declared_screen", None)
+        if screen is not None:
+            return {"width": int(screen[0]), "height": int(screen[1])}
+        return {"width": 1280, "height": 720}
+
+    def _validate_viewport(self, viewport: Any) -> Tuple[int, int]:
+        """Validate a context or page viewport against the declared persona screen."""
+        try:
+            usable = getattr(self, "declared_usable_viewport", None)
+            screen = getattr(self, "declared_screen", None)
+            if usable is not None:
+                return validate_viewport_for_screen(viewport, usable, screen or usable)
+            return validate_viewport_dict(viewport)
+        except ValueError as exc:
+            raise ProtocolException(str(exc)) from exc
+
+    def apply_session_drift(
+        self,
+        *,
+        timezone_id: Optional[str] = None,
+        geolocation: Optional[Dict[str, float]] = None,
+        has_geolocation: bool = False,
+        old_timezone: Optional[str] = None,
+        old_geolocation: Optional[Dict[str, float]] = None,
+    ) -> int:
+        """Push updated session timezone and/or geolocation to live contexts inheriting defaults."""
+        if getattr(self, "_closing", False) or self.disposed:
+            return 0
+        updated = 0
+        for ctx in list(self.contexts):
+            if getattr(ctx, "is_closing_or_closed", getattr(ctx, "disposed", False)):
+                continue
+            touched = False
+            if timezone_id is not None:
+                if getattr(ctx, "_explicit_timezone", None) is True:
+                    inherits_tz = False
+                else:
+                    inherits_tz = getattr(ctx, "_inherits_session_timezone", None)
+                if inherits_tz is None:
+                    cur_tz = ctx.options.get("timezoneId") if isinstance(ctx.options, dict) else None
+                    inherits_tz = cur_tz in (None, "", old_timezone)
+                if inherits_tz:
+                    if isinstance(ctx.options, dict):
+                        ctx.options["timezoneId"] = timezone_id
+                    try:
+                        self._context_send(
+                            "Browser.setTimezoneOverride",
+                            {"browserContextId": ctx.context_id, "timezoneId": timezone_id},
+                        )
+                        ctx._sent_timezone_override = True
+                        touched = True
+                    except Exception:
+                        pass
+            if has_geolocation:
+                if getattr(ctx, "_explicit_geolocation", None) is True:
+                    inherits_geo = False
+                else:
+                    inherits_geo = getattr(ctx, "_inherits_session_geolocation", None)
+                if inherits_geo is None:
+                    cur_geo = ctx.options.get("geolocation") if isinstance(ctx.options, dict) else None
+                    inherits_geo = cur_geo is None or cur_geo == old_geolocation
+                if inherits_geo:
+                    geo_copy = dict(geolocation) if geolocation is not None else None
+                    if isinstance(ctx.options, dict):
+                        ctx.options["geolocation"] = geo_copy
+                    try:
+                        self._context_send(
+                            "Browser.setGeolocationOverride",
+                            {"browserContextId": ctx.context_id, "geolocation": geo_copy},
+                        )
+                        ctx._sent_geolocation_override = geo_copy is not None
+                        touched = True
+                    except Exception:
+                        pass
+            if touched:
+                updated += 1
+        return updated
+
+    def set_on_persona_change(self, callback: Optional[Callable[[Any], None]]) -> None:
+        with self._persona_lock:
+            self._persona_on_change = callback
+
+    def _persona_stat(self) -> Optional[Tuple[int, int, int]]:
+        if self._persona_file is None:
+            return None
+        try:
+            st = os.stat(self._persona_file)
+        except OSError:
+            return None
+        return (st.st_mtime_ns, st.st_size, st.st_ino)
+
+    def _start_persona_watcher(self) -> None:
+        if self._persona_file is None:
+            return
+        self._persona_last_stat = self._persona_stat()
+        if self._persona_snapshot is None and self._persona_last_stat is not None:
+            try:
+                parsed = json.loads(self._persona_file.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict):
+                    self._persona_snapshot = parsed
+            except Exception:
+                self._persona_snapshot = {}
+        elif self._persona_snapshot is None:
+            self._persona_snapshot = {}
+        try:
+            self.conn.add_close_listener(self._persona_stop.set)
+        except Exception:
+            pass
+        try:
+            self.server.on_shutdown(self._signal_persona_stop)
+            self.server.after_shutdown(self._join_persona_watcher)
+        except Exception:
+            pass
+        thread = threading.Thread(
+            target=self._watch_persona_loop,
+            name="invpw-persona-watch",
+            daemon=True,
+        )
+        self._persona_thread = thread
+        thread.start()
+
+    def _signal_persona_stop(self) -> None:
+        stop = getattr(self, "_persona_stop", None)
+        if stop is not None:
+            stop.set()
+
+    def _join_persona_watcher(self, timeout: float = 5.0) -> None:
+        self._signal_persona_stop()
+        thread = getattr(self, "_persona_thread", None)
+        self._persona_thread = None
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=timeout)
+
+    def _stop_persona_watcher(self) -> None:
+        self._join_persona_watcher()
+
+    def _watch_persona_loop(self) -> None:
+        while not self._persona_stop.is_set() and not self._closing and not self.disposed:
+            if self._persona_stop.wait(0.15):
+                return
+            if self._closing or self.disposed:
+                return
+            sig = self._persona_stat()
+            if sig is None or sig == self._persona_last_stat:
+                continue
+            try:
+                self._reload_persona_file()
+            except Exception as exc:  # noqa: BLE001
+                self._persona_last_error = str(exc)
+            else:
+                if self._persona_last_read_parsed:
+                    self._persona_last_stat = sig
+
+    @staticmethod
+    def _ctx_has_explicit(ctx: Any, field: str) -> bool:
+        val = getattr(ctx, f"_explicit_{field}", None)
+        return bool(val) if val is not None else False
+
+    def _reload_persona_file(self) -> Any:
+        """Read, validate, and atomically apply an updated persona JSON file."""
+        if self._persona_file is None or self._closing or self.disposed:
+            return None
+        with self._persona_lock:
+            self._persona_last_read_parsed = False
+            try:
+                raw = self._persona_file.read_bytes()
+            except OSError as exc:
+                self._persona_last_error = str(exc)
+                warnings.warn(
+                    "invisible_playwright: could not read live persona file %s: %s"
+                    % (self._persona_file, exc),
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                return None
+            if not raw.strip():
+                self._persona_last_error = "empty persona file"
+                return None
+            try:
+                parsed = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                self._persona_last_error = str(exc)
+                warnings.warn(
+                    "invisible_playwright: ignoring invalid live persona update: %s" % exc,
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                return None
+            self._persona_last_read_parsed = True
+            current = self._persona_snapshot if self._persona_snapshot is not None else {}
+            try:
+                patch = validate_live_persona_update(current, parsed)
+            except ValueError as exc:
+                self._persona_last_error = str(exc)
+                warnings.warn(
+                    "invisible_playwright: ignoring invalid live persona update: %s" % exc,
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                return None
+            if not patch.changed_fields:
+                self._persona_last_error = None
+                self._persona_snapshot = dict(patch.snapshot)
+                return patch
+            if patch.juggler_payload:
+                if self.browser_name == "chromium" and hasattr(
+                    self.conn, "set_context_explicit_overrides"
+                ):
+                    for ctx in list(self.contexts):
+                        if getattr(ctx, "is_closing_or_closed", getattr(ctx, "disposed", False)):
+                            continue
+                        self.conn.set_context_explicit_overrides(
+                            ctx.context_id,
+                            timezone=self._ctx_has_explicit(ctx, "timezone"),
+                            locale=self._ctx_has_explicit(ctx, "locale"),
+                            geolocation=self._ctx_has_explicit(ctx, "geolocation"),
+                        )
+                try:
+                    self.conn.send(
+                        "Browser.applyLivePersona",
+                        patch.juggler_payload,
+                        timeout=10.0,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    self._persona_last_error = str(exc)
+                    if not (self._closing or self.disposed or self._persona_stop.is_set()):
+                        warnings.warn(
+                            "invisible_playwright: engine rejected live persona update: %s" % exc,
+                            RuntimeWarning,
+                            stacklevel=2,
+                        )
+                    return None
+            if patch.keyboard_layout is not None:
+                self.layout = patch.keyboard_layout
+                for ctx in list(self.contexts):
+                    with self._targets_lock:
+                        pages = list(ctx.pages)
+                    for page in pages:
+                        kb = getattr(page, "keyboard", None)
+                        if kb is not None and hasattr(kb, "set_layout"):
+                            try:
+                                kb.set_layout(patch.keyboard_layout)
+                            except Exception:
+                                pass
+            for ctx in list(self.contexts):
+                if getattr(ctx, "is_closing_or_closed", getattr(ctx, "disposed", False)):
+                    continue
+                opts = getattr(ctx, "options", None)
+                opts_dict = opts if isinstance(opts, dict) else None
+                if patch.timezone is not None and not self._ctx_has_explicit(ctx, "timezone"):
+                    if self.browser_name != "chromium" and getattr(
+                        ctx, "_sent_timezone_override", False
+                    ):
+                        try:
+                            self.conn.send(
+                                "Browser.setTimezoneOverride",
+                                _address(ctx.context_id, {"timezoneId": patch.timezone}),
+                                timeout=10.0,
+                            )
+                        except Exception:
+                            pass
+                    if opts_dict is not None:
+                        opts_dict["timezoneId"] = patch.timezone
+                if patch.locale is not None and not self._ctx_has_explicit(ctx, "locale"):
+                    if self.browser_name != "chromium" and getattr(
+                        ctx, "_sent_locale_override", False
+                    ):
+                        try:
+                            self.conn.send(
+                                "Browser.setLocaleOverride",
+                                _address(ctx.context_id, {"locale": patch.locale}),
+                                timeout=10.0,
+                            )
+                        except Exception:
+                            pass
+                    primary_tag = patch.locale.split(",")[0].strip()
+                    if primary_tag and opts_dict is not None:
+                        opts_dict["locale"] = primary_tag
+                if patch.has_geolocation and not self._ctx_has_explicit(ctx, "geolocation"):
+                    geo_copy = dict(patch.geolocation) if patch.geolocation is not None else None
+                    if self.browser_name != "chromium" and getattr(
+                        ctx, "_sent_geolocation_override", False
+                    ):
+                        try:
+                            self.conn.send(
+                                "Browser.setGeolocationOverride",
+                                _address(ctx.context_id, {"geolocation": geo_copy}),
+                                timeout=10.0,
+                            )
+                            ctx._sent_geolocation_override = geo_copy is not None
+                        except Exception:
+                            pass
+                    if opts_dict is not None:
+                        opts_dict["geolocation"] = geo_copy
+            self._persona_snapshot = dict(patch.snapshot)
+            self._persona_last_error = None
+            callback = self._persona_on_change
+        if callback is not None:
+            try:
+                callback(patch)
+            except Exception:
+                pass
+        return patch
+
+    def released(self) -> None:
+        self._stop_persona_watcher()
 
     @property
     def thread_starter(self) -> "ThreadStarterLease":
@@ -6680,7 +10207,13 @@ class BrowserDispatcher(Dispatcher):
         target the engine answered and the number the client gave; leaving
         the block without it (the request failed) still ends the request, so
         an adoption waiting on it learns it was not this one."""
-        with self._targets_lock:
+        with self._pages_ready:
+            pending_internal = getattr(self, "_pending_internal_contexts", None)
+            while pending_internal and pending_internal.get(context_id):
+                if self._is_context_closing_or_closed(context_id):
+                    raise juggler.TargetClosedError(
+                        "Target page, context or browser has been closed")
+                self._pages_ready.wait(0.2)
             self._unanswered[context_id] = self._unanswered.get(context_id, 0) + 1
         answer: List = []
         try:
@@ -6851,30 +10384,56 @@ class BrowserDispatcher(Dispatcher):
         does not shift the second one's number.
         """
         drop_spontaneous = False
+        close_leaked_sid: Optional[str] = None
+        is_internal_target = False
         with self._targets_lock:
             if not self._adopt_enabled:
                 return
-            if target_id in self._page_targets or target_id in self._adoptions:
-                return
-            opener = self._page_targets.get(opener_id) if opener_id else None
-            maybe_requested = (
-                opener is None
-                and (target_id in self._answered_numbers
-                     or bool(self._unanswered.get(browser_context_id)))
-            )
-            if not maybe_requested and self._context_for_popup(browser_context_id) is None:
-                drop_spontaneous = True
+            internal_targets = getattr(self, "_internal_targets", None)
+            if internal_targets is not None and target_id in internal_targets:
+                is_internal_target = True
+                need_close = getattr(self, "_internal_targets_need_close", None)
+                if need_close is not None and target_id in need_close and session_id:
+                    close_leaked_sid = session_id
             else:
-                self._adoptions[target_id] = _Adoption(target_id, opener, browser_context_id, session_id)
-                if opener is not None:
-                    opener.popups_opened += 1
-                    number: Optional[int] = popup_number(opener.number,
-                                                         opener.popups_opened)
-                elif maybe_requested:
-                    number = None
+                if target_id in self._page_targets or target_id in self._adoptions:
+                    return
+                opener = self._page_targets.get(opener_id) if opener_id else None
+                pending_internal = getattr(self, "_pending_internal_contexts", None)
+                maybe_internal = (
+                    opener is None
+                    and bool(pending_internal and pending_internal.get(browser_context_id))
+                )
+                maybe_requested = (
+                    opener is None
+                    and (target_id in self._answered_numbers
+                         or bool(self._unanswered.get(browser_context_id)))
+                )
+                if (
+                    not maybe_requested
+                    and not maybe_internal
+                    and self._context_for_popup(browser_context_id) is None
+                ):
+                    drop_spontaneous = True
                 else:
-                    self._strays += 1
-                    number = popup_number(None, self._strays)
+                    self._adoptions[target_id] = _Adoption(target_id, opener, browser_context_id, session_id)
+                    if opener is not None:
+                        opener.popups_opened += 1
+                        number: Optional[int] = popup_number(opener.number,
+                                                             opener.popups_opened)
+                    elif maybe_requested or maybe_internal:
+                        number = None
+                    else:
+                        self._strays += 1
+                        number = popup_number(None, self._strays)
+        if is_internal_target:
+            if close_leaked_sid is not None:
+                self._starter.start(
+                    target=self._close_leaked_internal_target,
+                    args=(target_id, close_leaked_sid),
+                    name="invpw-close-scratch-%s" % target_id[:8],
+                )
+            return
         if drop_spontaneous:
             with self._sessions_ready:
                 if session_id is None or self._sessions.get(target_id) == session_id:
@@ -7015,6 +10574,33 @@ class BrowserDispatcher(Dispatcher):
         """
         with self._targets_lock:
             adoption = self._adoptions.get(target_id)
+        if number is None:
+            internal_cv = getattr(self, "_internal_new_page_cv", self._pages_ready)
+            pending_internal = getattr(self, "_pending_internal_contexts", None)
+            internal_targets = getattr(self, "_internal_targets", None)
+            deadline = time.monotonic() + 35.0
+            with internal_cv:
+                while (
+                    pending_internal
+                    and pending_internal.get(browser_context_id)
+                    and (internal_targets is None or target_id not in internal_targets)
+                    and not getattr(adoption, "internal", False)
+                    and not getattr(self, "_closing", False)
+                    and not self.disposed
+                ):
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        break
+                    internal_cv.wait(min(0.2, left))
+                if (
+                    adoption is None
+                    or getattr(adoption, "internal", False)
+                    or (internal_targets is not None and target_id in internal_targets)
+                    or self._adoptions.get(target_id) is not adoption
+                ):
+                    if self._adoptions.get(target_id) is adoption:
+                        self._adoptions.pop(target_id, None)
+                    return
         page = None
         context = None
         session = session_id
@@ -7230,6 +10816,13 @@ class BrowserDispatcher(Dispatcher):
             except Exception:
                 pass
 
+    def _fail_session_pending(self, session_id: Optional[str]) -> None:
+        if not session_id:
+            return
+        fn = getattr(self.conn, "fail_session_pending", None)
+        if callable(fn):
+            fn(session_id)
+
     def _handle_detach(self, target_id: Optional[str],
                        session_id: Optional[str]) -> None:
         """The engine reports a target gone: an engine-side close (or a popup that died before it finished attaching). Never blocks the
@@ -7241,33 +10834,60 @@ class BrowserDispatcher(Dispatcher):
         if not target_id:
             return
         waiting = None
+        is_internal = False
         with self._targets_lock:
-            # The target is gone: nothing comes from it any more, so the opener kept for its downloads goes too.
-            self._gone_openers.pop(target_id, None)
-            adoption = self._adoptions.get(target_id)
-            if adoption is not None:
-                adoption.gone = True
-                adoption.note("detach seen in state " + adoption.state)
-                if adoption.state == "waiting":
-                    waiting = adoption.page
-            page = self._page_targets.get(target_id)
+            internal_targets = getattr(self, "_internal_targets", None)
+            need_close = getattr(self, "_internal_targets_need_close", None)
+            if need_close is not None:
+                need_close.discard(target_id)
+            if internal_targets is not None and target_id in internal_targets:
+                internal_targets.discard(target_id)
+                is_internal = True
+            if not is_internal:
+                # The target is gone: nothing comes from it any more, so the opener kept for its downloads goes too.
+                self._gone_openers.pop(target_id, None)
+                adoption = self._adoptions.get(target_id)
+                if adoption is not None:
+                    adoption.gone = True
+                    adoption.note("detach seen in state " + adoption.state)
+                    if adoption.state == "waiting":
+                        waiting = adoption.page
+                page = self._page_targets.get(target_id)
+            else:
+                adoption = None
+                page = None
+        if is_internal:
+            with self._sessions_ready:
+                if session_id is None or self._sessions.get(target_id) == session_id:
+                    old_sid = self._sessions.pop(target_id, None)
+                else:
+                    old_sid = None
+            fail_sid = session_id or old_sid
+            if fail_sid:
+                self.forget(fail_sid)
+                self._fail_session_pending(fail_sid)
+            return
         if adoption is not None:
             if waiting is not None:
                 # Built and waiting for its Page.ready: the wait ends now (TargetClosedError) and the adoption announces the page closed.
                 waiting.lifecycle.detach()
+            self._fail_session_pending(session_id or (waiting.session if waiting is not None else None))
             return
         if page is None:
             # A target that never became a page: only its buffered events
             # and its session entry are left to drop.
             with self._sessions_ready:
-                self._sessions.pop(target_id, None)
-            if session_id:
-                self.forget(session_id)
+                old_sid = self._sessions.pop(target_id, None)
+            fail_sid = session_id or old_sid
+            if fail_sid:
+                self.forget(fail_sid)
+                self._fail_session_pending(fail_sid)
             return
         try:
             page.announce_closed()
         except Exception:
             pass
+        self._fail_session_pending(session_id or page.session)
 
     def _page_over(self, page: PageDispatcher) -> None:
         """Forget a page everywhere this browser keeps it.
@@ -7291,6 +10911,345 @@ class BrowserDispatcher(Dispatcher):
             if self._sessions.get(page.target_id) == page.session:
                 del self._sessions[page.target_id]
         self.forget(page.session)
+
+    def _with_scratch_page(
+        self,
+        context_id: Optional[str],
+        fn: Callable[[Lifecycle, InjectedScript, str], Any],
+    ) -> Any:
+        """Run `fn(lifecycle, injected, frame_id)` on a hidden internal page in
+        `context_id` whose intercepted requests are answered locally with an
+        empty 200 OK HTML document (offline & HTTPS safe, zero client events)."""
+        # Fail closed when Firefox cannot intercept requests (dom.serviceWorkers.enabled=false):
+        # never open an unintercepted scratch page that would leak real network traffic.
+        self.require_interception("storage_state() closed-origin localStorage access")
+        if getattr(self, "_closing", False) or self.disposed:
+            raise juggler.TargetClosedError(
+                "Target page, context or browser has been closed"
+            )
+        ctx = self._context_for_popup(context_id)
+        scratch_lock = getattr(ctx, "_scratch_lock", None) if ctx is not None else None
+        scratch_cm = scratch_lock if scratch_lock is not None else contextlib.nullcontext()
+        with scratch_cm:
+            return self._run_with_scratch_page_locked(context_id, ctx, fn)
+
+    def _close_leaked_internal_target(self, target_id: str, session_id: str) -> None:
+        closed_ok = False
+        try:
+            self.conn.send(
+                "Page.close",
+                {"runBeforeUnload": False},
+                session=session_id,
+                timeout=10.0,
+            )
+            closed_ok = True
+        except Exception:
+            pass
+        if closed_ok:
+            with self._targets_lock:
+                self._internal_targets.discard(target_id)
+                self._internal_targets_need_close.discard(target_id)
+            with self._sessions_ready:
+                if self._sessions.get(target_id) == session_id:
+                    self._sessions.pop(target_id, None)
+            try:
+                self.forget(session_id)
+            except Exception:
+                pass
+
+    def _run_with_scratch_page_locked(
+        self,
+        context_id: Optional[str],
+        ctx: Optional["BrowserContextDispatcher"],
+        fn: Callable[[Lifecycle, InjectedScript, str], Any],
+    ) -> Any:
+        if getattr(self, "_closing", False) or self.disposed:
+            raise juggler.TargetClosedError(
+                "Target page, context or browser has been closed"
+            )
+        suppressed_init_scripts = False
+        temporarily_online = False
+        if ctx is not None:
+            init_lock = getattr(ctx, "_init_scripts_lock", None)
+            init_cm = init_lock if init_lock is not None else contextlib.nullcontext()
+            with init_cm:
+                if getattr(ctx, "_init_scripts", None):
+                    ctx._init_scripts_suppressed = getattr(ctx, "_init_scripts_suppressed", 0) + 1
+                    suppressed_init_scripts = True
+                    self.conn.send(
+                        "Browser.setInitScripts",
+                        _address(context_id, {"scripts": []}),
+                        timeout=20.0,
+                    )
+            off_lock = getattr(ctx, "_offline_lock", None)
+            off_cm = off_lock if off_lock is not None else contextlib.nullcontext()
+            with off_cm:
+                if getattr(ctx, "_offline", False):
+                    self.conn.send(
+                        "Browser.setOnlineOverride",
+                        _address(context_id, {"override": None}),
+                        timeout=20.0,
+                    )
+                    temporarily_online = True
+        target_id: Optional[str] = None
+        session: Optional[str] = None
+        lifecycle: Optional[Lifecycle] = None
+        injected: Optional[InjectedScript] = None
+        listener_added = False
+        closed_ok = False
+        try:
+            with self._internal_new_page_cv:
+                while self._unanswered.get(context_id):
+                    if getattr(self, "_closing", False) or self.disposed:
+                        raise juggler.TargetClosedError(
+                            "Target page, context or browser has been closed"
+                        )
+                    self._internal_new_page_cv.wait(0.2)
+                self._pending_internal_contexts[context_id] = (
+                    self._pending_internal_contexts.get(context_id, 0) + 1
+                )
+            try:
+                result = self.conn.send(
+                    "Browser.newPage", _address(context_id, {}), timeout=30.0
+                )
+                target_id = result["targetId"]
+            finally:
+                with self._targets_lock:
+                    if target_id is not None:
+                        self._internal_targets.add(target_id)
+                        ad = self._adoptions.pop(target_id, None)
+                        if ad is not None:
+                            ad.internal = True  # type: ignore[attr-defined]
+                    left = self._pending_internal_contexts.get(context_id, 1) - 1
+                    if left > 0:
+                        self._pending_internal_contexts[context_id] = left
+                    else:
+                        self._pending_internal_contexts.pop(context_id, None)
+                    self._internal_new_page_cv.notify_all()
+
+            def _on_scratch_event(method: str, params: Dict, ev_session: Any) -> None:
+                if ev_session != session:
+                    return
+                if method == "Network.requestWillBeSent" and params.get("isIntercepted"):
+                    rid = params.get("requestId")
+                    if rid:
+                        self.conn.post(
+                            "Network.fulfillInterceptedRequest",
+                            {
+                                "requestId": rid,
+                                "status": 200,
+                                "statusText": "OK",
+                                "headers": [{"name": "content-type", "value": "text/html"}],
+                                "base64body": "",
+                            },
+                            session=session,
+                        )
+
+            session = self.session_for(target_id, timeout=20.0)
+            with self.events_gate():
+                lifecycle = Lifecycle(self.conn, session)
+                injected = InjectedScript(self.conn, session)
+                self.conn.add_listener(_on_scratch_event)
+                listener_added = True
+                self.replay(session, self.conn.dispatch_event)
+            injected.install()
+            frame_id = lifecycle.wait_for_main_frame(timeout=20.0)
+            lifecycle.wait_for_page_ready(timeout=20.0)
+            self.conn.send(
+                "Network.setRequestInterception",
+                {"enabled": True},
+                session=session,
+                timeout=20.0,
+            )
+            return fn(lifecycle, injected, frame_id)
+        finally:
+            if listener_added:
+                try:
+                    self.conn.remove_listener(_on_scratch_event)
+                except Exception:
+                    pass
+            if lifecycle is not None:
+                try:
+                    lifecycle.detach()
+                except Exception:
+                    pass
+            if injected is not None:
+                try:
+                    injected.detach()
+                except Exception:
+                    pass
+            if session is not None:
+                try:
+                    self.conn.send(
+                        "Page.close",
+                        {"runBeforeUnload": False},
+                        session=session,
+                        timeout=10.0,
+                    )
+                    closed_ok = True
+                except Exception:
+                    pass
+            if target_id is not None:
+                if closed_ok:
+                    with self._targets_lock:
+                        self._internal_targets.discard(target_id)
+                        self._internal_targets_need_close.discard(target_id)
+                    with self._sessions_ready:
+                        if session is None or self._sessions.get(target_id) == session:
+                            self._sessions.pop(target_id, None)
+                else:
+                    # Page.close could not run (e.g. session_for failed): keep target_id
+                    # marked internal so a late attach never adopts it as a stray page,
+                    # and close it as soon as a session exists.
+                    late_sid: Optional[str] = None
+                    with self._targets_lock:
+                        self._internal_targets.add(target_id)
+                        self._internal_targets_need_close.add(target_id)
+                    with self._sessions_ready:
+                        late_sid = self._sessions.get(target_id)
+                    if late_sid and late_sid != session:
+                        self._close_leaked_internal_target(target_id, late_sid)
+            if session is not None and closed_ok:
+                try:
+                    self.forget(session)
+                except Exception:
+                    pass
+            if temporarily_online and ctx is not None:
+                off_lock = getattr(ctx, "_offline_lock", None)
+                off_cm = off_lock if off_lock is not None else contextlib.nullcontext()
+                with off_cm:
+                    if getattr(ctx, "_offline", False) and not ctx.is_closing_or_closed and not self.disposed:
+                        try:
+                            self.conn.send(
+                                "Browser.setOnlineOverride",
+                                _address(context_id, {"override": "offline"}),
+                                timeout=20.0,
+                            )
+                        except Exception:
+                            pass
+            if suppressed_init_scripts and ctx is not None:
+                init_lock = getattr(ctx, "_init_scripts_lock", None)
+                init_cm = init_lock if init_lock is not None else contextlib.nullcontext()
+                with init_cm:
+                    ctx._init_scripts_suppressed = max(
+                        0, getattr(ctx, "_init_scripts_suppressed", 1) - 1
+                    )
+                    if (
+                        ctx._init_scripts_suppressed == 0
+                        and not ctx.is_closing_or_closed
+                        and not self.disposed
+                    ):
+                        try:
+                            self.conn.send(
+                                "Browser.setInitScripts",
+                                _address(
+                                    context_id,
+                                    {
+                                        "scripts": [
+                                            {"script": s}
+                                            for s in getattr(ctx, "_init_scripts", ())
+                                        ]
+                                    },
+                                ),
+                                timeout=20.0,
+                            )
+                        except Exception:
+                            pass
+
+    def _eval_local_storage(
+        self,
+        injected: Any,
+        frame_id: str,
+        expression: str,
+        *,
+        timeout: float = 20.0,
+        repeatable: bool = False,
+    ) -> Any:
+        """Evaluate a `localStorage` expression in the safest world for the engine.
+
+        On Chromium, the isolated `UTILITY_WORLD` shares DOM `localStorage` with
+        the main world without exposing calls to main-world `Storage.prototype`
+        hooks. On Firefox, the utility world runs under Gecko's
+        `ExpandedPrincipal` which throws `SecurityError` on `window.localStorage`,
+        so Firefox must stay in `CALLER_WORLD` (`evaluate_in_caller`).
+        """
+        if self.browser_name == "chromium":
+            eval_util = getattr(injected, "evaluate_in_utility", None)
+            if callable(eval_util):
+                return eval_util(frame_id, expression, timeout=timeout)
+            eval_plain = getattr(injected, "evaluate", None)
+            if callable(eval_plain):
+                return eval_plain(frame_id, expression, timeout=timeout)
+        try:
+            return injected.evaluate_in_caller(
+                frame_id, expression, timeout=timeout, repeatable=repeatable
+            )
+        except TypeError:
+            return injected.evaluate_in_caller(
+                frame_id, expression, timeout=timeout
+            )
+
+    def _eval_scratch_origin(
+        self,
+        lifecycle: Lifecycle,
+        injected: InjectedScript,
+        frame_id: str,
+        origin: str,
+        expression: str,
+        *,
+        timeout: float = 30.0,
+    ) -> Any:
+        """Navigate the scratch page to `origin + "/"` and evaluate `expression`
+        once the execution context for `origin` is active (retrying across
+        cross-process `ContextDestroyed` or pre-navigation stale contexts)."""
+        deadline = time.monotonic() + timeout
+        lifecycle.goto(
+            origin + "/__pw_storage_state__",
+            frame_id=frame_id,
+            until="domcontentloaded",
+            timeout=timeout,
+        )
+        cv = getattr(injected, "_contexts_changed", None)
+        while True:
+            rem = max(0.5, deadline - time.monotonic())
+            raw = self._eval_local_storage(
+                injected, frame_id, expression, timeout=rem, repeatable=True
+            )
+            if raw != "__WRONG_ORIGIN__":
+                return raw
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise ProtocolException(
+                    f"scratch page did not reach origin {origin!r} within {timeout:.0f}s"
+                )
+            if cv is not None:
+                with cv:
+                    cv.wait(min(0.05, left))
+            else:
+                time.sleep(min(0.02, left))
+
+    def _restore_storage_state_origins(
+        self,
+        context_id: Optional[str],
+        origin_items: List[Tuple[str, List[Tuple[str, str]]]],
+    ) -> None:
+        if not origin_items:
+            return
+
+        def _write_all(
+            lifecycle: Lifecycle, injected: InjectedScript, frame_id: str
+        ) -> None:
+            for origin, items in origin_items:
+                self._eval_scratch_origin(
+                    lifecycle,
+                    injected,
+                    frame_id,
+                    origin,
+                    _write_local_storage_js(items, expected_origin=origin),
+                    timeout=30.0,
+                )
+
+        self._with_scratch_page(context_id, _write_all)
 
     #: Context options that are ENGINE state, with the Juggler command and the
     #: field name each one travels in.
@@ -7344,6 +11303,8 @@ class BrowserDispatcher(Dispatcher):
         if getattr(self, "_closing", False) or self.disposed:
             raise juggler.TargetClosedError(
                 "Target page, context or browser has been closed")
+        params = dict(params)
+        explicit_meta = params.pop("_invpw_explicit_overrides", None)
         # ⛔ NO BOUND OF ITS OWN, on this or on any option below, for the
         # reason `op_new_page` gives (#321): Playwright's newContext carries no
         # timeout, and the first context of a session is created in the same
@@ -7361,6 +11322,7 @@ class BrowserDispatcher(Dispatcher):
             raise
         context = BrowserContextDispatcher(self.server, self, params,
                                            context_id)
+        self._record_context_override_flags(context, params, explicit_meta)
         if context.disposed:
             try:
                 self.conn.send("Browser.removeBrowserContext",
@@ -7372,6 +11334,32 @@ class BrowserDispatcher(Dispatcher):
         self.contexts.append(context)
         self.emit("context", {"context": context.channel})
         return {"context": context.channel}
+
+    def _record_context_override_flags(
+        self,
+        context: "BrowserContextDispatcher",
+        params: Dict[str, Any],
+        explicit_meta: Any = None,
+    ) -> None:
+        context._sent_timezone_override = bool(params.get("timezoneId"))
+        context._sent_locale_override = bool(params.get("locale"))
+        context._sent_geolocation_override = bool(params.get("geolocation"))
+        if isinstance(explicit_meta, dict):
+            context._explicit_timezone = bool(explicit_meta.get("timezone", False))
+            context._explicit_locale = bool(explicit_meta.get("locale", False))
+            context._explicit_geolocation = bool(explicit_meta.get("geolocation", False))
+            context._inherits_session_timezone = not context._explicit_timezone
+            context._inherits_session_locale = not context._explicit_locale
+            context._inherits_session_geolocation = not context._explicit_geolocation
+            if self.browser_name == "chromium" and hasattr(
+                self.conn, "set_context_explicit_overrides"
+            ):
+                self.conn.set_context_explicit_overrides(
+                    context.context_id,
+                    timezone=context._explicit_timezone,
+                    locale=context._explicit_locale,
+                    geolocation=context._explicit_geolocation,
+                )
 
     def _apply_context_options(self, context_id: Optional[str], params: Dict) -> None:
         """Push the options the caller asked for into the engine.
@@ -7402,6 +11390,50 @@ class BrowserDispatcher(Dispatcher):
         # core's seal, and that engine has the command; a build without it is
         # an engine mismatch, refused at launch, not a case to detect here by
         # reading the text of an error.
+        storage_state = params.get("storageState")
+        if isinstance(storage_state, dict):
+            _validate_storage_state(storage_state)
+        if _context_has_no_viewport(params):
+            if params.get("deviceScaleFactor"):
+                raise ProtocolException(
+                    '"deviceScaleFactor" option is not supported with null "viewport"'
+                )
+            if params.get("isMobile"):
+                raise ProtocolException(
+                    '"isMobile" option is not supported with null "viewport"'
+                )
+        rec_video = params.get("recordVideo")
+        if isinstance(rec_video, dict) and rec_video.get("fps") is not None:
+            fps = rec_video["fps"]
+            if (
+                not isinstance(fps, (int, float))
+                or isinstance(fps, bool)
+                or fps <= 0
+            ):
+                raise ProtocolException(
+                    f'"recordVideo.fps" must be a positive number, got {fps}'
+                )
+        if params.get("selectorEngines"):
+            raise ProtocolException(
+                "selectors.register() / custom selectorEngines are not supported by "
+                "invisible-playwright: custom selector engines are fixed when the "
+                "injected script is built"
+            )
+        screen_param = params.get("screen")
+        if screen_param is not None:
+            try:
+                req_sw, req_sh = validate_viewport_dict(screen_param)
+            except ValueError as exc:
+                raise ProtocolException(
+                    "invalid context screen option: %s" % exc
+                ) from exc
+            declared_scr = getattr(self, "declared_screen", None)
+            if declared_scr is not None and (req_sw, req_sh) != declared_scr:
+                raise ProtocolException(
+                    "context screen %dx%d does not match the browser's declared "
+                    "persona screen %dx%d: screen dimensions are fixed at launch"
+                    % (req_sw, req_sh, declared_scr[0], declared_scr[1])
+                )
         if params.get("serviceWorkers") == "block":
             self._context_send("Browser.setServiceWorkersBlocked", {
                 "browserContextId": context_id, "blocked": True})
@@ -7438,7 +11470,13 @@ class BrowserDispatcher(Dispatcher):
                 # that decision's primary, gets back the list the profile
                 # declared. It refuses "auto": that is decided once, at launch,
                 # from the egress, and this side does not know the proxy.
-                value = SessionLocale.of(value).accept_languages
+                if not (isinstance(value, str) and "," in value):
+                    value = SessionLocale.of(value).accept_languages
+            if name == "timezoneId":
+                try:
+                    value = validate_windows_timezone(value)
+                except ValueError as exc:
+                    raise ProtocolException(str(exc)) from exc
             self._context_send(command,
                            {"browserContextId": context_id, field: value})
         # ⛔ The rest of the option set, each one a lever that was arriving
@@ -7447,13 +11485,22 @@ class BrowserDispatcher(Dispatcher):
         # ONCE, as context options, and never again - so a place that forgets
         # one is a feature that silently does not exist rather than one that
         # fails.
+        # Dispatch ignoreHTTPSErrors BEFORE setContextProxy so that when
+        # Firefox's TRRService::MaybeWarmStealthDoHConnections() immediately
+        # warms DoH for the new userContextId, certificate overrides are
+        # already active on that context.
+        if params.get("ignoreHTTPSErrors"):
+            self._context_send("Browser.setIgnoreHTTPSErrors",
+                           {"browserContextId": context_id,
+                            "ignoreHTTPSErrors": True})
         # A context may carry its OWN proxy, and Playwright documents it as
         # overriding the browser-level one. Same refusal as the launch path:
         # a context whose proxy cannot be expressed must not come back usable.
         if params.get("proxy"):
             try:
+                proxy_dict, cbn, p80 = _proxy_dict_and_caps(params["proxy"])
                 if self.browser_name == "chromium":
-                    proxy = parse_proxy(params["proxy"]).as_engine_command()
+                    proxy = parse_proxy(proxy_dict).as_engine_command()
                 else:
                     # ⛔ MEASURED BEFORE IT IS SENT. The proxy's UDP exit (does its UDP leave from the address of its TCP?)
                     # travels in this very command, as `udp`, and without it the engine drops the UDP of every SOCKS5
@@ -7463,7 +11510,13 @@ class BrowserDispatcher(Dispatcher):
                     # async clients and for a remote one alike. A `udp` key in what the caller wrote is not read. The core WAITS for
                     # the final verdict before it returns, and this browser's cache keeps it: only the first context given an
                     # endpoint pays the wait.
-                    proxy = context_proxy_command(params["proxy"], self.udp_stun_servers, self.udp_exit_cache)
+                    proxy = context_proxy_command(
+                        proxy_dict,
+                        self.udp_stun_servers,
+                        self.udp_exit_cache,
+                        connect_by_name=cbn,
+                        port80_connect=p80,
+                    )
             except ValueError as exc:
                 raise ProtocolException(
                     "new_context(proxy=...) cannot be applied: %s" % exc)
@@ -7474,12 +11527,9 @@ class BrowserDispatcher(Dispatcher):
             self._context_send("Browser.setExtraHTTPHeaders",
                            {"browserContextId": context_id,
                             "headers": headers})
-        if params.get("offline"):
-            self._context_send("Browser.setOnlineOverride",
-                           {"browserContextId": context_id,
-                            "override": "offline"})
         geolocation = params.get("geolocation")
         if geolocation:
+            _validate_geolocation(geolocation)
             self._context_send("Browser.setGeolocationOverride",
                            {"browserContextId": context_id,
                             "geolocation": geolocation})
@@ -7491,23 +11541,17 @@ class BrowserDispatcher(Dispatcher):
                 self._context_send("Browser.setHTTPCredentials",
                                {"browserContextId": context_id,
                                 "credentials": normalized_creds})
-        if params.get("ignoreHTTPSErrors"):
-            self._context_send("Browser.setIgnoreHTTPSErrors",
-                           {"browserContextId": context_id,
-                            "ignoreHTTPSErrors": True})
         if params.get("bypassCSP"):
             self._context_send("Browser.setBypassCSP",
                            {"browserContextId": context_id,
                             "bypassCSP": True})
-        # ⛔ Inverted on purpose: Playwright says `javaScriptEnabled=False`,
-        # Juggler says `javaScriptDisabled=True`. Passing one straight into the
-        # other would turn scripting OFF for every default context, which is
-        # the kind of inversion that looks like the site being broken.
-        if params.get("javaScriptEnabled") is False:
-            self._context_send("Browser.setJavaScriptDisabled",
-                           {"browserContextId": context_id,
-                            "javaScriptDisabled": True})
         if params.get("hasTouch"):
+            if getattr(self, "declared_max_touch_points", None) == 0:
+                raise ProtocolException(
+                    "new_context(has_touch=True) is not allowed on a persona with "
+                    "max_touch_points == 0: pin hardware.max_touch_points > 0 at launch "
+                    "if you need a touchscreen persona"
+                )
             self._context_send("Browser.setTouchOverride",
                            {"browserContextId": context_id,
                             "hasTouch": True})
@@ -7522,22 +11566,20 @@ class BrowserDispatcher(Dispatcher):
                            {"browserContextId": context_id, "origin": "*",
                             "permissions": _engine_permissions(
                                 permissions, browser_name=self.browser_name)})
-        storage_state = params.get("storageState")
-        if isinstance(storage_state, dict):
-            if storage_state.get("origins"):
-                raise ProtocolException(
-                    "new_context(storage_state=...) with per-origin localStorage "
-                    "is not implemented: restoring only the cookies would look "
-                    "like it worked and leave half the session missing. Use "
-                    "page.evaluate on each origin, or open an issue")
-            cookies = storage_state.get("cookies") or []
-            if cookies:
-                self._context_send(
-                    "Browser.setCookies",
-                    {"browserContextId": context_id, "cookies": cookies},
-                )
         viewport = None if _context_has_no_viewport(params) else params.get("viewport")
+        if (
+            viewport is None
+            and not _context_has_no_viewport(params)
+            and (params.get("deviceScaleFactor") or params.get("isMobile"))
+        ):
+            fallback_fn = getattr(self, "default_viewport_fallback", None)
+            viewport = (
+                fallback_fn()
+                if callable(fallback_fn)
+                else {"width": 1280, "height": 720}
+            )
         if viewport:
+            self._validate_viewport(viewport)
             # ⛔ `screen` is a SEPARATE option from `viewport` and rides in
             # the same command. Without it the page reports a screen the size
             # of its own window, which no real desktop has ever done and which
@@ -7572,6 +11614,31 @@ class BrowserDispatcher(Dispatcher):
                 "behavior": ("cancel" if params.get("acceptDownloads") == "deny"
                              else "saveToDisk"),
                 "downloadsDir": self._downloads_dir(context_id)}})
+        if isinstance(storage_state, dict):
+            cookies = _prepare_cookies_for_engine(
+                storage_state.get("cookies") or [],
+                browser_name=self.browser_name,
+            )
+            if cookies:
+                self._context_send(
+                    "Browser.setCookies",
+                    {"browserContextId": context_id, "cookies": cookies},
+                )
+            origin_items = _normalize_storage_origins(storage_state.get("origins"))
+            if origin_items:
+                self._restore_storage_state_origins(context_id, origin_items)
+        if params.get("offline"):
+            self._context_send("Browser.setOnlineOverride",
+                           {"browserContextId": context_id,
+                            "override": "offline"})
+        # ⛔ Inverted on purpose: Playwright says `javaScriptEnabled=False`,
+        # Juggler says `javaScriptDisabled=True`. Passing one straight into the
+        # other would turn scripting OFF for every default context, which is
+        # the kind of inversion that looks like the site being broken.
+        if params.get("javaScriptEnabled") is False:
+            self._context_send("Browser.setJavaScriptDisabled",
+                           {"browserContextId": context_id,
+                            "javaScriptDisabled": True})
 
     def _downloads_dir(self, context_id: Optional[str]) -> str:
         """The directory this context's downloads land in, under one root that
@@ -7712,8 +11779,11 @@ class BrowserDispatcher(Dispatcher):
         if getattr(self, "_closing", False) or self.disposed:
             raise juggler.TargetClosedError(
                 "Target page, context or browser has been closed")
+        params = dict(params)
+        explicit_meta = params.pop("_invpw_explicit_overrides", None)
         self._apply_context_options(None, params)
         context = BrowserContextDispatcher(self.server, self, params, None)
+        self._record_context_override_flags(context, params, explicit_meta)
         if context.disposed:
             raise juggler.TargetClosedError(
                 "Target page, context or browser has been closed")
@@ -7729,37 +11799,82 @@ class BrowserDispatcher(Dispatcher):
         return self.server.object(guid).op_new_page({"pageNumber": number})
 
     def op_close(self, params: Dict) -> Any:
-        self._closing = True
-        for ctx in list(self.contexts):
-            ctx._closing = True
+        if params.get("reason"):
+            self._close_reason = str(params["reason"])
+        with self._close_lock:
+            if self.disposed:
+                return None
+            self._closing = True
+            self._signal_persona_stop()
+            for ctx in list(self.contexts):
+                ctx._closing = True
+                try:
+                    self.end_waits_of(ctx)
+                except Exception:
+                    pass
+            with self._targets_lock:
+                waiting = []
+                for a in self._adoptions.values():
+                    a.gone = True
+                    if a.state == "waiting" and a.page is not None:
+                        waiting.append(a.page)
+                self._pages_ready.notify_all()
+            with self._sessions_ready:
+                self._sessions_ready.notify_all()
+            for page in waiting:
+                try:
+                    page.lifecycle.detach()
+                except Exception:
+                    pass
             try:
-                self.end_waits_of(ctx)
+                self.conn.remove_listener(self._route_browser_event)
             except Exception:
                 pass
-        with self._targets_lock:
-            waiting = []
-            for a in self._adoptions.values():
-                a.gone = True
-                if a.state == "waiting" and a.page is not None:
-                    waiting.append(a.page)
-            self._pages_ready.notify_all()
-        with self._sessions_ready:
-            self._sessions_ready.notify_all()
-        for page in waiting:
             try:
-                page.lifecycle.detach()
+                self._starter.stop()
             except Exception:
                 pass
-        try:
-            self.conn.remove_listener(self._route_browser_event)
-        except Exception:
-            pass
-        try:
-            self.conn.close()
-        except Exception:
-            pass
-        self.emit_and_dispose("close")
-        return None
+            try:
+                self.conn.close()
+            except Exception:
+                pass
+            self._join_persona_watcher()
+            # ⛔ STRICT EVENT ORDER: every page of every context emits "close"
+            # before its context emits "close", and every context emits "close"
+            # before the browser emits "close" (client "disconnected").
+            for ctx in list(self.contexts):
+                while True:
+                    with self._targets_lock:
+                        pages = list(ctx.pages)
+                    if not pages:
+                        break
+                    for page in pages:
+                        try:
+                            page.announce_closed()
+                        except Exception:
+                            pass
+                    with self._targets_lock:
+                        if list(ctx.pages) == pages:
+                            ctx.pages.clear()
+                            break
+                try:
+                    ctx.emit_and_dispose("close")
+                except Exception:
+                    pass
+                closed_ev = getattr(ctx, "_closed_event", None)
+                if closed_ev is not None:
+                    closed_ev.set()
+            self.emit_and_dispose("close")
+            return None
+
+    def op_kill_for_tests(self, params: Dict) -> Any:
+        proc = getattr(self.conn, "process", None) or getattr(self.conn, "_process", None)
+        if proc is not None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        return self.op_close({})
 
 
 class BrowserTypeDispatcher(Dispatcher):
@@ -7803,10 +11918,18 @@ class BrowserTypeDispatcher(Dispatcher):
                 "launch_persistent_context() needs a userDataDir: without one "
                 "it is just launch(), and the profile it is supposed to keep "
                 "would be a temporary directory")
+        try:
+            validate_profile_dir(directory)
+        except ValueError as exc:
+            raise ProtocolException(
+                "launch_persistent_context() invalid userDataDir: %s" % exc
+            ) from exc
         browser_channel = self.op_launch(dict(params, userDataDir=directory))
         browser = self.server.object(browser_channel["browser"]["guid"])
         try:
             context = browser.op_default_context(params)["context"]
+            ctx_obj = self.server.object(context["guid"])
+            ctx_obj.op_new_page({"pageNumber": 0})
         except BaseException:
             browser.op_close({})
             raise
@@ -7819,6 +11942,23 @@ class BrowserTypeDispatcher(Dispatcher):
             raise ProtocolException(
                 "launch needs an executablePath: invisible_playwright pins its "
                 "own engine and never downloads one at launch time")
+        for raw_arg in params.get("args") or ():
+            low_arg = str(raw_arg).lower()
+            if (
+                low_arg in ("--user-data-dir", "-profile", "--profile")
+                or low_arg.startswith(("--user-data-dir=", "-profile=", "--profile="))
+            ):
+                raise ProtocolException(
+                    "Pass user_data_dir parameter to 'browser_type.launch_persistent_context' "
+                    "instead of specifying '--user-data-dir' argument"
+                )
+        raw_proxy = params.get("proxy")
+        if (
+            isinstance(raw_proxy, dict)
+            and str(raw_proxy.get("server") or "").strip().lower()
+            in ("per-context", "http://per-context")
+        ):
+            params = dict(params, proxy=None)
         # ⛔ A NAMED ENVIRONMENT IS THE WHOLE ENVIRONMENT; NAMING NOTHING MEANS
         # INHERIT. Two facts, one per half, and each was learned the hard way.
         #
@@ -7866,6 +12006,7 @@ class BrowserTypeDispatcher(Dispatcher):
         # Read BEFORE `take_session_motion` takes it out: it never reaches the profile.
         udp_stun_servers = session_udp_stun_servers(launch_prefs)
         udp_exit = session_udp_exit(launch_prefs)
+        persona_file, persona_snapshot = session_persona_config(launch_prefs)
         environment = _launch_environment(params.get("env"))
         named = {e["name"] for e in params.get("env") or []}
         environment.update({k: v for k, v in session_env.items() if k not in named})
@@ -7892,6 +12033,9 @@ class BrowserTypeDispatcher(Dispatcher):
         # answered in Python.
         pointer_draws = session_draws_pointer(launch_prefs)
         prefs, session_seed, motion_budget_s = take_session_motion(launch_prefs)
+        declared_screen, declared_usable_viewport, declared_max_touch_points = (
+            _extract_declared_persona_geometry(prefs)
+        )
         # The keyboard the session decided, out of the prefs before the
         # profile sees them; without it, the language alone decides.
         keyboard_layout = prefs.pop(KEYBOARD_LAYOUT_PREF, None) or profiles_pref(
@@ -7925,10 +12069,20 @@ class BrowserTypeDispatcher(Dispatcher):
         proxy = None
         if params.get("proxy"):
             try:
-                # The measure is the one the launch's geo step made for this proxy, handed here in the prefs (nothing is
-                # asked of the network here, and nothing is remembered): `unmeasured` when there is none, never a claimed
-                # `coherent`.
-                proxy = launch_proxy_command(params["proxy"], udp_exit=udp_exit)
+                if isinstance(params["proxy"], ProxyEndpoint):
+                    proxy_dict, cbn, p80 = _proxy_dict_and_caps(params["proxy"])
+                    eff_udp = udp_exit if udp_exit is not None else params["proxy"].udp
+                    proxy = launch_proxy_command(
+                        proxy_dict,
+                        udp_exit=eff_udp,
+                        connect_by_name=cbn,
+                        port80_connect=p80,
+                    )
+                else:
+                    # The measure is the one the launch's geo step made for this proxy, handed here in the prefs (nothing is
+                    # asked of the network here, and nothing is remembered): `unmeasured` when there is none, never a claimed
+                    # `coherent`.
+                    proxy = launch_proxy_command(params["proxy"], udp_exit=udp_exit)
             except ValueError as exc:
                 raise ProtocolException("launch(proxy=...) cannot be applied: "
                                         "%s" % exc)
@@ -7943,7 +12097,16 @@ class BrowserTypeDispatcher(Dispatcher):
                               headless=bool(params.get("headless", True)),
                               env=env, argv_extra=params.get("args") or [],
                               ready_timeout=ready, proxy=proxy)
-        self.server.on_shutdown(lambda: removal.close(conn))
+        browser_holder: List[Any] = []
+
+        def _shutdown_browser() -> None:
+            if browser_holder:
+                browser_holder[0]._signal_persona_stop()
+            removal.close(conn)
+            if browser_holder:
+                browser_holder[0]._join_persona_watcher()
+
+        self.server.on_shutdown(_shutdown_browser)
         # ⛔ A LAUNCH THAT FAILS FROM HERE ON CLOSES THE BROWSER IT STARTED.
         # A browser that is running and was never handed to the caller is one
         # nobody will close before the server shuts down.
@@ -7958,14 +12121,25 @@ class BrowserTypeDispatcher(Dispatcher):
                 # session's language in its country (German in Switzerland
                 # types on the Swiss keyboard).
                 layout=keyboard_layout, pointer_draws=pointer_draws,
-                udp_stun_servers=udp_stun_servers)
+                udp_stun_servers=udp_stun_servers,
+                declared_screen=declared_screen,
+                declared_usable_viewport=declared_usable_viewport,
+                declared_max_touch_points=declared_max_touch_points,
+                persona_file=persona_file,
+                persona_snapshot=persona_snapshot)
+            browser._shutdown_wired = True
+            browser_holder.append(browser)
         except BaseException:
             conn.close()
             raise
         # The verdict the launch's geo step measured for the session's proxy is the browser's first one, as the core's `launch`
         # keeps it: a context given the same endpoint does not measure it again.
         if params.get("proxy"):
-            browser.udp_exit_cache.remember(params["proxy"], udp_exit)
+            if isinstance(params["proxy"], ProxyEndpoint):
+                proxy_dict, _, _ = _proxy_dict_and_caps(params["proxy"])
+                browser.udp_exit_cache.remember(proxy_dict, udp_exit)
+            else:
+                browser.udp_exit_cache.remember(params["proxy"], udp_exit)
         browser.engine_dir = os.path.dirname(str(executable))
         return {"browser": browser.channel}
 

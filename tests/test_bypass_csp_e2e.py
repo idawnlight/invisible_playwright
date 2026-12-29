@@ -1,4 +1,10 @@
-"""`bypass_csp=True` lifts the page's policy; without it the policy holds.
+"""`bypass_csp=True` lifts CSP for automation while keeping the page's own CSP intact.
+
+Under the S11 contract, `bypass_csp=True` allows automation calls
+(`add_script_tag`, `add_style_tag`, and `evaluate`, including `window.eval`
+invoked inside `page.evaluate`) to succeed while intentionally keeping the
+page's own CSP enforced against the page's own scripts (such as inline
+`<script>` tags), so sites probing their own CSP cannot detect automation.
 
 ⛔ KNOWN-BAD, issue #295, reproduced on firefox-40: a context created with
 `bypass_csp=True` kept enforcing every policy the page sent. The wrapper sent
@@ -9,8 +15,8 @@ firefox-41 the CSP code reads it, for the header and for a <meta> policy.
 ⛔ AND THE OTHER HALF IS NOT DECORATION. The same port left that docshell flag
 uninitialized, so a docshell Juggler never wrote to could have bypassed CSP by
 accident once something read the flag. Fresh contexts WITHOUT the option must
-still block the page's inline script and eval; several of them, because an
-uninitialized bit is not wrong every time.
+still block the page's inline script, `window.eval`, and `add_script_tag`;
+several of them, because an uninitialized bit is not wrong every time.
 """
 from __future__ import annotations
 
@@ -54,13 +60,16 @@ def _serve():
 
 
 def _what_the_page_could_do(page):
-    """What the PAGE's own code could do under its policy.
+    """Probe the page's own inline script alongside automation's `window.eval`
+    and `add_script_tag`.
 
     ⛔ THE PAGE'S `eval`, `window.eval`, NOT THE CALLER'S. Since firefox-49 the
     caller's code runs in a world of its own ([B322]), and its own `eval` is
-    that world's, which the page's policy does not govern (see the last
-    assertion of the test). `window.eval` is the page's function, so calling it
-    asks the page's policy, as an `eval` in the page's own script would."""
+    that world's, which the page's policy does not govern (see the assertion
+    inside the no-bypass loop). `window.eval` is the page's function: without
+    `bypass_csp` the page's CSP blocks it, while under S11 `bypass_csp=True`
+    allows automation's `page.evaluate` (including `window.eval`) and
+    `add_script_tag` to succeed while the page's own inline script stays blocked."""
     page.add_script_tag(content="window.added = 7")
     return {
         "inline": page.evaluate("() => window.inline === 1"),
@@ -76,7 +85,9 @@ def test_bypass_csp_lifts_the_page_policy_and_its_absence_keeps_it(firefox_binar
 
     srv, base = _serve()
     blocked = {"inline": False, "eval": "EvalError", "added": False}
-    lifted = {"inline": True, "eval": 4, "added": True}
+    # Under S11, bypass_csp=True keeps the page's own CSP intact (inline stays
+    # blocked) while allowing automation's window.eval and add_script_tag.
+    lifted = {"inline": False, "eval": 4, "added": True}
     try:
         with InvisiblePlaywright(seed=4245, binary_path=firefox_binary,
                                  headless=True) as browser:
@@ -95,7 +106,9 @@ def test_bypass_csp_lifts_the_page_policy_and_its_absence_keeps_it(firefox_binar
                 page = ctx.new_page()
                 page.goto(base + path, wait_until="load")
                 assert _what_the_page_could_do(page) == lifted, (
-                    "%s: bypass_csp=True left the page's policy in force" % path)
+                    "%s: bypass_csp=True must keep the page's own inline script "
+                    "blocked while allowing automation window.eval and "
+                    "add_script_tag" % path)
                 ctx.close()
     finally:
         srv.shutdown()

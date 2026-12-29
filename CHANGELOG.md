@@ -4,6 +4,19 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.66.0] - 2026-12-29
+
+### Added
+- **Firefox `162.0.2` (`firefox-162.0.2-r1`) & Chromium `159.0.8154.112` (`chromium-159.0.8154.112-r2`) paired with `invisible_core==162.90.0`**:
+  - Unified pre-launch schema-2 seal & stealth provenance verification across both Firefox (`verify_engine`) and Chromium (`verify_chromium_engine`, enforcing `binary_sha256`, `binary_size`, and `INVISIBLE_CHROMIUM_PROFILE` marker even when `binary_path` or `INVPW_CHROMIUM_BINARY_PATH` is passed, with `INVISIBLE_CHROMIUM_SEAL_FILE` override symmetry).
+  - Added `invisible-playwright fetch --backend {firefox,chromium,all}` and Chromium seal digest/origin reporting in `invisible-playwright version`.
+  - Native Chromium HTTP/HTTPS/SOCKS5 proxy authentication (`0004-native-proxy-auth.patch`) and Firefox stealth hardening across Tracks 0–3 (S0–S13: EME/FFVPX codecs, WebGL draw-noise/worker Y-flip, software vsync, math/audio/sandbox timezone hardening, live persona & bypass-CSP isolation, DoH-over-SOCKS5 & localhost proxy routing, headless zero-GTK `StealthHeadlessDragSession`).
+- **Official Microsoft Playwright `v1.66.1` dual-engine TCK compatibility & regular harness**:
+  - Wired `ariaSnapshot` (with cross-frame iframe stitching, `mode`/`depth`/`boxes`), pure-Python `to_match_aria_snapshot`, unified `_resolve_frame` (`enter-frame`, `any-frame`, `aria-ref=f<N>e<M>`), filtered `clear_cookies()`, `set_extra_http_headers()`, `ElementHandle.wait_for_selector()`, `Locator.wait_for_function()`, `launch_persistent_context` initial `about:blank` page, and `close(run_before_unload=True)`.
+  - Fixed O(N²) 100 MB Juggler pipe reading, Chromium CDP `Runtime.evaluate` event-worker barrier race (`_drain_event_barrier`), blank popup `Page.ready`, `data:` URL network suppression, redirect hop non-double-interception, `content(include_shadow=...)` parity, and standard Playwright `Call log:` / timeout / `TargetClosedError` formatting.
+  - Raised official `v1.66.1` 236-file sync TCK in-perimeter pass rate to **86.7%** on Firefox (`2,236` passed, `+551`) and **85.0%** on Chromium (`2,230` passed, `+492`), and integrated a fast regular dual-engine curated TCK gate (`scripts/fetch_upstream_tck.py`, `scripts/upstream_baseline.py --browser all --mode curated`, `tests/gates/tck_exclusions.json`, and `tests/gates/tck_baseline_{firefox,chromium}.json`: `1,181 / 1,181` passed in ~3 min).
+  - Verified zero regressions across all `4,111` `invisible_core` unit tests, `2,804+` `invisible_playwright` unit tests, `26` `invisible_chromium` tests, and `1,257 / 1,257` local `e2e.yml` tests (`PW_CHECK_PROTOCOL=1`, zero reruns).
+
 ## [0.65.2] - 2026-12-21
 
 ### Fixed

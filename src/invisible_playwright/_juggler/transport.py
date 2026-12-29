@@ -56,7 +56,21 @@ from invisible_playwright._pw._impl.errors import parse_error
 from invisible_playwright._pw._impl.transport import Transport
 
 from . import wire
-from .dispatcher import Deferred, Server
+from .dispatcher import Deferred, Server, TargetClosedError, _ALLOW_DEFERRED
+
+#: Browser-unblocking control-plane methods (route answers, dialog answers,
+#: exposed-binding replies). Dispatched on a dedicated fast lane so blocking
+#: operations saturating the regular pool can never deadlock them (#592).
+CONTROL_PLANE_METHODS = frozenset((
+    "continue",
+    "fulfill",
+    "abort",
+    "redirectNavigationRequest",
+    "accept",
+    "dismiss",
+    "resolve",
+    "reject",
+))
 
 
 def _error_payload(failure: BaseException) -> Dict[str, str]:
@@ -74,9 +88,24 @@ def _error_payload(failure: BaseException) -> Dict[str, str]:
     name = type(failure).__name__
     if isinstance(failure, TimeoutError):
         name = "TimeoutError"
+    message = str(failure) or type(failure).__name__
+    if (
+        isinstance(failure, TargetClosedError)
+        and "Target page, context or browser has been closed" not in message
+        and "Page crashed" not in message
+        and any(
+            marker in message
+            for marker in (
+                "the pipe closed",
+                "the pipe is closed",
+                "Browser connection closed",
+            )
+        )
+    ):
+        message = "Target page, context or browser has been closed\n" + message
     return {
         "name": name,
-        "message": str(failure) or type(failure).__name__,
+        "message": message,
         "stack": "".join(traceback.format_exception(
             type(failure), failure, failure.__traceback__))[-4000:],
     }
@@ -96,14 +125,18 @@ class InProcessTransport(Transport):
     #: others, and exactly this few because our Juggler connection serialises
     #: on its own lock anyway: a bigger pool would only add contention.
     WORKERS = 4
+    #: Dedicated fast-lane workers reserved for `CONTROL_PLANE_METHODS`.
+    CONTROL_WORKERS = 2
 
     def __init__(self, loop: asyncio.AbstractEventLoop, server: Any) -> None:
         super().__init__(loop)
         self._server = server
         self._queue: queue.Queue = queue.Queue()
+        self._control_queue: queue.Queue = queue.Queue()
         self._stopped = threading.Event()
         self._stopped_future: asyncio.Future = loop.create_future()
         self._threads: list = []
+        self._control_threads: list = []
         #: The thread that runs the server's shutdown (see `request_stop`); None until the stop is requested.
         self._shutdown_thread: Optional[threading.Thread] = None
         #: Set once the raw thread has begun (or failed to begin) the shutdown thread, so the join below knows whether to wait.
@@ -121,10 +154,15 @@ class InProcessTransport(Transport):
         sentinels the pool needs, and the server's one starter (`Server.thread_starter`, shared with every browser's reader) starts them. Messages sent before a worker runs wait in the queue and are
         answered when it does, which is what `send` always relied on."""
         self._threads = [
-            threading.Thread(target=self._work, name="juggler-%d" % i, daemon=True)
+            threading.Thread(target=self._work, args=(self._queue,), name="juggler-%d" % i, daemon=True)
             for i in range(self.WORKERS)]
+        self._control_threads = [
+            threading.Thread(target=self._work, args=(self._control_queue,), name="juggler-ctrl-%d" % i, daemon=True)
+            for i in range(self.CONTROL_WORKERS)]
         server_starter = self._server.thread_starter
         for t in self._threads:
+            server_starter.start_built(t, self._workers_could_not_start)
+        for t in self._control_threads:
             server_starter.start_built(t, self._workers_could_not_start)
 
     def _workers_could_not_start(self, why: str) -> None:
@@ -155,6 +193,8 @@ class InProcessTransport(Transport):
         # a flag.
         for _ in self._threads:
             self._queue.put(None)
+        for _ in self._control_threads:
+            self._control_queue.put(None)
 
         def shutdown() -> None:
             try:
@@ -194,7 +234,7 @@ class InProcessTransport(Transport):
     def _join_workers(self) -> None:
         """What `wait_until_stopped` waits for besides the stop itself: the workers (and the shutdown thread, which has settled the stop
         and is ending). Blocking, so never on the loop."""
-        for t in self._threads:
+        for t in list(self._threads) + list(self._control_threads):
             # A worker the starter never started (the transport stopped first) has nothing to join.
             if t.is_alive():
                 t.join(timeout=5)
@@ -211,12 +251,16 @@ class InProcessTransport(Transport):
     def send(self, message: Dict) -> None:
         """⛔ ENQUEUE ONLY. Running the operation here would run it on the
         event loop, and every Juggler operation blocks."""
-        self._queue.put(message)
+        if message.get("method") in CONTROL_PLANE_METHODS:
+            self._control_queue.put(message)
+        else:
+            self._queue.put(message)
 
     # ── the worker side ─────────────────────────────────────────────────────
-    def _work(self) -> None:
+    def _work(self, source: Optional[queue.Queue] = None) -> None:
+        q = self._queue if source is None else source
         while True:
-            item = self._queue.get()
+            item = q.get()
             if item is None:
                 return
             message = item
@@ -226,7 +270,11 @@ class InProcessTransport(Transport):
             if message.get("method") in ("__waitInfo__", "__abort__"):
                 continue
             try:
-                result = self._server.handle(message)
+                token = _ALLOW_DEFERRED.set(True)
+                try:
+                    result = self._server.handle(message)
+                finally:
+                    _ALLOW_DEFERRED.reset(token)
             except Exception as failure:
                 self.reply_error(message.get("id"), failure)
             else:

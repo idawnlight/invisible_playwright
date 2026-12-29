@@ -515,11 +515,12 @@ def test_p0_4_op_read_all_coerces_none_values_to_empty_strings() -> None:
 
 
 # ---------------------------------------------------------------------------
-# P0-5: browser.new_context(storage_state=...) honors cookies & refuses origins
+# P0-5: browser.new_context(storage_state=...) honors cookies & origins, refuses indexedDB
 # ---------------------------------------------------------------------------
 def test_p0_5_new_context_applies_storage_state_cookies_and_refuses_origins() -> None:
+    server = Server()
     conn = _RecordingJuggler()
-    browser = BrowserDispatcher(Server(), None, conn, "151.0")
+    browser = BrowserDispatcher(server, None, conn, "151.0")
     conn.sent.clear()
 
     cookies = [{"name": "sid", "value": "abc", "domain": "example.test", "path": "/"}]
@@ -527,14 +528,41 @@ def test_p0_5_new_context_applies_storage_state_cookies_and_refuses_origins() ->
     set_cookies = [p for m, p in conn.sent if m == "Browser.setCookies"]
     assert set_cookies == [{"browserContextId": "CTX-1", "cookies": cookies}]
 
-    # Non-empty origins must refuse AND op_new_context must clean up the context.
+    # Non-empty localStorage origins now succeed, restore via _restore_storage_state_origins,
+    # and seed context._origins for immediate storage_state() round-trips.
+    restored: List[Tuple[Optional[str], Any]] = []
+    browser._restore_storage_state_origins = (  # type: ignore[method-assign]
+        lambda cid, items: restored.append((cid, items))
+    )
     conn.sent.clear()
-    with pytest.raises(ProtocolException, match="per-origin localStorage"):
+    res = browser.op_new_context(
+        {
+            "storageState": {
+                "cookies": cookies,
+                "origins": [{"origin": "https://example.test:443", "localStorage": [{"name": "a", "value": "1"}]}],
+            }
+        }
+    )
+    ctx = server._objects[res["context"]["guid"]]
+    assert restored == [("CTX-1", [("https://example.test", [("a", "1")])])]
+    assert "https://example.test" in ctx._origins
+    assert any(m == "Browser.setCookies" for m, _ in conn.sent)
+    assert not any(m == "Browser.removeBrowserContext" for m, _ in conn.sent)
+
+    # Non-empty indexedDB in origins must refuse AND op_new_context must clean up the context.
+    conn.sent.clear()
+    with pytest.raises(ProtocolException, match="IndexedDB"):
         browser.op_new_context(
             {
                 "storageState": {
                     "cookies": cookies,
-                    "origins": [{"origin": "https://example.test", "localStorage": [{"name": "a", "value": "1"}]}],
+                    "origins": [
+                        {
+                            "origin": "https://example.test",
+                            "localStorage": [],
+                            "indexedDB": [{"name": "db1", "version": 1, "stores": []}],
+                        }
+                    ],
                 }
             }
         )
@@ -609,14 +637,30 @@ def test_p1_1_element_handle_get_property_and_list_preserve_primitives() -> None
     ],
 )
 def test_p1_2_clear_cookies_refuses_string_and_regex_filters(params: Dict[str, Any]) -> None:
+    """Filtered clear_cookies fetches existing cookies and expires ONLY matching
+    ones via past-expiry Browser.setCookies, never calling Browser.clearCookies."""
     sent: List[Any] = []
     ctx = object.__new__(BrowserContextDispatcher)
-    ctx._browser_send = lambda m, p: sent.append((m, p))  # type: ignore[method-assign]
-    with pytest.raises(ProtocolException, match="whole context"):
-        ctx.op_clear_cookies(params)
-    assert sent == []
+    sample = [
+        {"name": "a", "value": "1", "domain": "example.test", "path": "/admin", "httpOnly": False, "secure": False},
+        {"name": "keep", "value": "2", "domain": "other.test", "path": "/public", "httpOnly": False, "secure": False},
+    ]
+
+    def _fake_send(m: str, p: Dict[str, Any]) -> Any:
+        sent.append((m, p))
+        if m == "Browser.getCookies":
+            return {"cookies": sample}
+        return {}
+
+    ctx._browser_send = _fake_send  # type: ignore[method-assign]
+    ctx.op_clear_cookies(params)
+    assert [m for m, _ in sent] == ["Browser.getCookies", "Browser.setCookies"]
+    expired = sent[1][1]["cookies"]
+    assert [c["name"] for c in expired] == ["a"]
+    assert expired[0]["expires"] == 0
 
     # Unfiltered call still clears cookies.
+    sent.clear()
     ctx.op_clear_cookies({})
     assert sent == [("Browser.clearCookies", {})]
 

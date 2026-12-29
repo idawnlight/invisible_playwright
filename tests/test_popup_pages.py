@@ -291,8 +291,10 @@ def test_popup_in_persistent_context(firefox_binary, harness, tmp_path):
 
 def test_no_phantom_page_at_startup(firefox_binary, tmp_path):
     """Targets predating the browser (the initial tab at `Browser.enable`)
-    are recorded, never adopted: 0 pages before `new_page()`, exactly 1
-    after - in a fresh context AND in the persistent default context.
+    are recorded, never adopted: a fresh non-persistent context has 0 pages
+    before `new_page()` and 1 after; a persistent context starts with its
+    single Playwright-standard initial `about:blank` page (1 before
+    `new_page()`, 2 after) and never adopts a phantom extra tab.
 
     Sequential launches (never nested): two sync sessions cannot share one
     thread."""
@@ -311,9 +313,10 @@ def test_no_phantom_page_at_startup(firefox_binary, tmp_path):
     with InvisiblePlaywright(seed=42, binary_path=firefox_binary,
                              headless=True, humanize=False,
                              profile_dir=str(tmp_path / "profile2")) as pctx:
-        assert len(pctx.pages) == 0
+        assert len(pctx.pages) == 1
+        assert pctx.pages[0].url == "about:blank"
         pctx.new_page()
-        assert len(pctx.pages) == 1, (
+        assert len(pctx.pages) == 2, (
             f"phantom page adopted at startup: "
             f"{[p.url for p in pctx.pages]}")
 

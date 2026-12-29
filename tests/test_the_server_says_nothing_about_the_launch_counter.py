@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import pytest
 
+from invisible_core import COMPOSER_STAMP_PREF, CURRENT_COMPOSER_STAMP
 from invisible_playwright._juggler import server
 
 pytestmark = pytest.mark.unit
@@ -26,6 +27,7 @@ def test_a_launch_composes_no_launch_counter_pref(marked):
     prefs = {"y": 2}
     if marked:
         prefs[server.COMPOSED_PREF] = True
+        prefs[COMPOSER_STAMP_PREF] = CURRENT_COMPOSER_STAMP
     composed, _env = server.session_for_launch(prefs, "firefox")
     assert composed["y"] == 2
     assert not [k for k in composed if "usage_ping" in k]

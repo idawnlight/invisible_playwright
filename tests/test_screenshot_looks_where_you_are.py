@@ -219,7 +219,9 @@ def scale_shots(tmp_path_factory, firefox_binary):
     clip = {"x": 40, "y": 30, "width": 408, "height": 342}
     srv, url = _serve()
     try:
-        with InvisiblePlaywright(seed=42, pin={"screen.dpr": 1.5},
+        with InvisiblePlaywright(seed=42,
+                                 pin={"screen.width": 3840, "screen.height": 2160, "screen.dpr": 1.5},
+                                 viewport={"width": 800, "height": 600},
                                  binary_path=firefox_binary, headless=True,
                                  locale="en-US", timezone="UTC") as browser:
             page = browser.new_context(

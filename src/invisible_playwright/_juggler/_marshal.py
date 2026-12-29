@@ -284,13 +284,49 @@ def _console_text(args: list) -> str:
         if not isinstance(a, dict):
             pieces.append(str(a))
         elif "value" in a:
-            pieces.append(str(a["value"]))
+            val = a["value"]
+            if val is True:
+                pieces.append("true")
+            elif val is False:
+                pieces.append("false")
+            elif val is None:
+                pieces.append("undefined" if a.get("type") == "undefined" else "null")
+            else:
+                pieces.append(str(val))
         elif a.get("preview"):
             pieces.append(str(a["preview"]))
         elif a.get("unserializableValue"):
             pieces.append(str(a["unserializableValue"]))
         else:
-            pieces.append(str(a.get("type") or "object"))
+            subtype = a.get("subtype")
+            rtype = a.get("type")
+            if subtype == "null":
+                pieces.append("null")
+            elif subtype == "array":
+                pieces.append("Array")
+            elif subtype == "error":
+                pieces.append("Error")
+            elif subtype == "promise":
+                pieces.append("Promise")
+            elif subtype in (
+                "node",
+                "regexp",
+                "date",
+                "map",
+                "set",
+                "weakmap",
+                "weakset",
+                "generator",
+                "proxy",
+                "typedarray",
+            ):
+                pieces.append(f"JSHandle@{subtype}")
+            elif rtype == "undefined":
+                pieces.append("undefined")
+            elif rtype in ("object", "function", "symbol"):
+                pieces.append(f"JSHandle@{rtype}")
+            else:
+                pieces.append(str(rtype or "object"))
     return " ".join(pieces)
 
 

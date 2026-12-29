@@ -128,6 +128,7 @@ def test_context_options_have_no_bound_of_their_own(monkeypatch):
     seen = _launch(monkeypatch, engine)
     try:
         engine.bounds.clear()
+        seen["browser"].declared_max_touch_points = 10
         seen["browser"].op_new_context({
             "proxy": PROXY, "extraHTTPHeaders": [{"name": "a", "value": "b"}],
             "offline": True, "geolocation": {"latitude": 1, "longitude": 2},
@@ -135,7 +136,7 @@ def test_context_options_have_no_bound_of_their_own(monkeypatch):
             "ignoreHTTPSErrors": True, "bypassCSP": True,
             "javaScriptEnabled": False, "hasTouch": True,
             "permissions": ["geolocation"], "locale": "de-DE",
-            "viewport": {"width": 800, "height": 600},
+            "viewport": {"width": 800, "height": 500},
             "serviceWorkers": "block"})
     finally:
         seen["server"].shutdown()

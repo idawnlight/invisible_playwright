@@ -64,12 +64,50 @@ function base64ToTypedArray(base64, TypedArrayConstructor) {
     bytes[i] = binary.charCodeAt(i);
   return new TypedArrayConstructor(bytes.buffer);
 }
-function parseEvaluationResultValue(value, handles = [], refs = /* @__PURE__ */ new Map()) {
+function parseEvaluationResultValue(value, handles = [], refs = []) {
   if (Object.is(value, void 0))
     return void 0;
+  if (Array.isArray(value)) {
+    const tag = value[0];
+    if (tag === "a") {
+      const result = [];
+      refs[refs.length] = result;
+      for (let i = 1; i < value.length; i++)
+        result[i - 1] = parseEvaluationResultValue(value[i], handles, refs);
+      return result;
+    }
+    if (tag === "o") {
+      const result = {};
+      refs[refs.length] = result;
+      for (let i = 1; i < value.length; i += 2) {
+        const k = value[i];
+        const v = parseEvaluationResultValue(value[i + 1], handles, refs);
+        if (k !== "__proto__")
+          result[k] = v;
+      }
+      return result;
+    }
+    if (tag === "m") {
+      const result = /* @__PURE__ */ new Map();
+      refs[refs.length] = result;
+      for (let i = 1; i < value.length; i += 2) {
+        const k = parseEvaluationResultValue(value[i], handles, refs);
+        result.set(k, parseEvaluationResultValue(value[i + 1], handles, refs));
+      }
+      return result;
+    }
+    if (tag === "s") {
+      const result = /* @__PURE__ */ new Set();
+      refs[refs.length] = result;
+      for (let i = 1; i < value.length; i++)
+        result.add(parseEvaluationResultValue(value[i], handles, refs));
+      return result;
+    }
+    return void 0;
+  }
   if (typeof value === "object" && value) {
     if ("ref" in value)
-      return refs.get(value.ref);
+      return refs[value.ref - 1];
     if ("v" in value) {
       if (value.v === "undefined")
         return void 0;
@@ -100,25 +138,12 @@ function parseEvaluationResultValue(value, handles = [], refs = /* @__PURE__ */ 
     }
     if ("r" in value)
       return new RegExp(value.r.p, value.r.f);
-    if ("a" in value) {
-      const result = [];
-      refs.set(value.id, result);
-      for (const a of value.a)
-        result.push(parseEvaluationResultValue(a, handles, refs));
-      return result;
-    }
-    if ("o" in value) {
-      const result = {};
-      refs.set(value.id, result);
-      for (const { k, v } of value.o) {
-        if (k === "__proto__")
-          continue;
-        result[k] = parseEvaluationResultValue(v, handles, refs);
-      }
-      return result;
-    }
     if ("h" in value)
       return handles[value.h];
+    if ("fn" in value) {
+      const name = value.fn;
+      return (...args) => globalThis[kBindingsControllerProperty].callBinding(name, ...args);
+    }
     if ("ta" in value)
       return base64ToTypedArray(value.ta.b, typedArrayConstructors[value.ta.k]);
     if ("ab" in value)
@@ -243,6 +268,8 @@ class Argument:
         self._copies: List[str] = []
         self._decoded: Optional[str] = None
         self._argument: Optional[Dict] = None
+        self._next_ref = 0
+        self._ref_map: Dict[int, int] = {}
         self._is_plain = _is_plain(tagged)
         try:
             if self._is_plain:
@@ -263,7 +290,7 @@ class Argument:
         if not isinstance(node, dict):
             return node
         if "ref" in node:
-            return {"ref": node["ref"]}
+            return {"ref": self._ref_map.get(node["ref"], node["ref"])}
         if "n" in node:
             number = node["n"]
             if isinstance(number, float) and number != number:
@@ -292,15 +319,19 @@ class Argument:
         if "ab" in node:
             return {"ab": node["ab"]}
         if "a" in node:
-            spec = {"a": [self._to_spec(x) for x in node["a"]]}
+            self._next_ref += 1
             if "id" in node:
-                spec["id"] = node["id"]
-            return spec
+                self._ref_map[node["id"]] = self._next_ref
+            return ["a", *(self._to_spec(x) for x in node["a"])]
         if "o" in node:
-            spec = {"o": [{"k": entry["k"], "v": self._to_spec(entry["v"])} for entry in node["o"]]}
+            self._next_ref += 1
             if "id" in node:
-                spec["id"] = node["id"]
-            return spec
+                self._ref_map[node["id"]] = self._next_ref
+            out: List[Any] = ["o"]
+            for entry in node["o"]:
+                out.append(entry["k"])
+                out.append(self._to_spec(entry["v"]))
+            return out
         if "h" in node:
             return self._handle(node["h"])
         raise ProtocolException("Attempting to deserialize unexpected value: %r" % (node,))
@@ -398,7 +429,7 @@ class Argument:
             if spec["v"] in _SPECIAL_NUMBERS:
                 return {"unserializableValue": spec["v"]}
             return {"value": None} if spec["v"] == "null" else {}
-        if not isinstance(spec, dict):
+        if not isinstance(spec, (dict, list)):
             return {"value": spec}
         decoded = self.injected.call_raw(
             self.context, DECODER, [{"value": spec}] + [{"objectId": o} for o in self._objects], by_value=False)

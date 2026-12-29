@@ -287,6 +287,108 @@ _ABORT_REASON_MAP = {
     "failed": "Failed",
 }
 
+_UNSAFE_CONTINUE_HEADERS = frozenset({
+    "available-dictionary",
+    "connection",
+    "content-length",
+    "cookie2",
+    "host",
+    "keep-alive",
+    "proxy-connection",
+    "set-cookie",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+})
+
+# Serialize WebIDL Storage (localStorage/sessionStorage) into a plain object on
+# returnByValue=True. V8's CDP ValueMirror skips named-property interceptors
+# (HasRealNamedProperty == false), which otherwise returns {} for Storage.
+# Uses only C++ brand-checked Prototype methods so Proxy targets trigger zero traps.
+_STORAGE_UNWRAP_EXPR = (
+    "((__r) => {"
+    " const __u = (v) => {"
+    "   if (v && typeof v === 'object' && typeof Storage === 'function') {"
+    "     try {"
+    "       const d = Object.getOwnPropertyDescriptor(Storage.prototype, 'length');"
+    "       if (d && d.get) {"
+    "         const n = d.get.call(v);"
+    "         const out = {};"
+    "         const kf = Storage.prototype.key;"
+    "         const gf = Storage.prototype.getItem;"
+    "         for (let i = 0; i < n; i++) {"
+    "           const k = kf.call(v, i);"
+    "           if (k !== null) out[k] = gf.call(v, k);"
+    "         }"
+    "         return out;"
+    "       }"
+    "     } catch {}"
+    "   }"
+    "   return v;"
+    " };"
+    " if (__r && typeof __r === 'object') {"
+    "   try { return Promise.prototype.then.call(__r, __u); } catch {}"
+    " }"
+    " return __u(__r);"
+    "})"
+)
+
+
+def _filter_safe_continue_headers(raw_headers: Any) -> List[Dict[str, str]]:
+    out: List[Dict[str, str]] = []
+    for entry in raw_headers or ():
+        if not isinstance(entry, dict):
+            continue
+        name = str(entry.get("name") or "")
+        if not name or name.startswith(":"):
+            continue
+        low = name.lower()
+        if low in _UNSAFE_CONTINUE_HEADERS or low.startswith("proxy-"):
+            continue
+        out.append({"name": name, "value": str(entry.get("value") or "")})
+    return out
+
+
+def _parse_extra_headers(raw: Any) -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    by_lower: Dict[str, str] = {}
+    if isinstance(raw, list):
+        items = [
+            (str(h["name"]), str(h.get("value") or ""))
+            for h in raw
+            if isinstance(h, dict) and "name" in h
+        ]
+    elif isinstance(raw, dict):
+        items = [(str(k), str(v)) for k, v in raw.items()]
+    else:
+        return out
+    for k, v in items:
+        low = k.lower()
+        prev = by_lower.get(low)
+        if prev is not None and prev != k:
+            out.pop(prev, None)
+        by_lower[low] = k
+        out[k] = v
+    return out
+
+
+def _merge_extra_http_headers(
+    ctx_headers: Dict[str, str], page_headers: Dict[str, str]
+) -> Dict[str, str]:
+    merged: Dict[str, str] = {}
+    by_lower: Dict[str, str] = {}
+    for source in (ctx_headers, page_headers):
+        for k, v in source.items():
+            low = k.lower()
+            prev = by_lower.get(low)
+            if prev is not None and prev != k:
+                merged.pop(prev, None)
+            by_lower[low] = k
+            merged[k] = str(v)
+    return merged
+
+
 # Match Firefox Juggler ResponseStorage bounds: 100 MiB total, 10 MiB per response.
 _CDP_NETWORK_ENABLE_PARAMS: Dict[str, Any] = {
     "maxTotalBufferSize": 100 * 1024 * 1024,
@@ -343,22 +445,49 @@ def _format_proxy_spec(
     p_host = str(proxy.get("host") or "").strip()
     p_port = proxy.get("port")
     has_creds = bool(proxy.get("username") or proxy.get("password"))
-    if p_type in ("socks", "socks5", "socks4") and has_creds:
+    if p_type == "socks4" and has_creds:
         raise juggler_conn.ProtocolError(
-            f"{where}: Chromium backend does not support SOCKS proxy username/password "
-            "authentication; use HTTP/HTTPS proxy authentication or backend='firefox'"
+            f"{where}: Socks4 proxy protocol does not support authentication "
+            "(Chromium backend does not support SOCKS proxy username/password authentication)"
+        )
+    if p_type in ("socks", "socks5") and has_creds:
+        raise juggler_conn.ProtocolError(
+            f"{where}: Browser does not support socks5 proxy authentication "
+            "(Chromium backend does not support SOCKS proxy username/password "
+            "authentication; use HTTP/HTTPS proxy authentication or backend='firefox')"
         )
     if not p_host:
         raise juggler_conn.ProtocolError(f"{where}: proxy host cannot be empty")
     scheme = "socks5" if p_type == "socks" else p_type
-    server_arg = f"{scheme}://{p_host}:{p_port}" if p_port else f"{scheme}://{p_host}"
+    host_for_url = (
+        f"[{p_host}]" if (":" in p_host and not p_host.startswith("[")) else p_host
+    )
+    server_arg = (
+        f"{scheme}://{host_for_url}:{p_port}" if p_port else f"{scheme}://{host_for_url}"
+    )
     raw_bypass = proxy.get("bypass")
-    bypass_str: Optional[str] = None
+    bypass_parts: List[str] = []
     if isinstance(raw_bypass, (list, tuple)):
-        joined = ",".join(str(x).strip() for x in raw_bypass if str(x).strip())
-        bypass_str = joined or None
+        for x in raw_bypass:
+            for item in str(x).replace(";", ",").split(","):
+                item = item.strip()
+                if item:
+                    bypass_parts.append(item)
     elif isinstance(raw_bypass, str) and raw_bypass.strip():
-        bypass_str = raw_bypass.strip()
+        for item in raw_bypass.replace(";", ",").split(","):
+            item = item.strip()
+            if item:
+                bypass_parts.append(item)
+    lower_parts = {part.lower() for part in bypass_parts}
+    explicit_loopback = any(
+        part in ("localhost", "127.0.0.1", "[::1]", "::1", "<local>", "<-loopback>")
+        or part.startswith("localhost:")
+        or part.startswith("127.0.0.1:")
+        for part in lower_parts
+    )
+    if not explicit_loopback:
+        bypass_parts.append("<-loopback>")
+    bypass_str: Optional[str] = ",".join(bypass_parts) if bypass_parts else None
     proxy_auth: Optional[Dict[str, str]] = None
     if proxy.get("username") is not None and proxy.get("username") != "":
         proxy_auth = {
@@ -366,6 +495,60 @@ def _format_proxy_spec(
             "password": str(proxy.get("password") or ""),
         }
     return server_arg, bypass_str, proxy_auth
+
+
+def _render_property_preview(prop: Dict[str, Any]) -> str:
+    nested = prop.get("valuePreview")
+    if isinstance(nested, dict):
+        return _render_object_preview(nested)
+    ptype = str(prop.get("type") or "")
+    psubtype = prop.get("subtype")
+    if psubtype == "null":
+        return "null"
+    if ptype == "undefined":
+        return "undefined"
+    if ptype == "function":
+        return str(prop.get("value") or "Function")
+    if "value" in prop:
+        return str(prop["value"])
+    return ptype or "Object"
+
+
+def _render_object_preview(preview: Dict[str, Any]) -> str:
+    subtype = preview.get("subtype")
+    desc = preview.get("description")
+    props = [p for p in (preview.get("properties") or ()) if isinstance(p, dict)]
+    overflow = bool(preview.get("overflow"))
+    if subtype == "array":
+        indexed: Dict[int, str] = {}
+        named: List[str] = []
+        max_idx = -1
+        for prop in props:
+            pname = str(prop.get("name") or "")
+            pval = _render_property_preview(prop)
+            if pname.isdigit():
+                idx = int(pname)
+                indexed[idx] = pval
+                if idx > max_idx:
+                    max_idx = idx
+            else:
+                named.append(f"{pname}: {pval}")
+        tokens: List[str] = []
+        for i in range(max_idx + 1):
+            tokens.append(indexed.get(i, ""))
+        tokens.extend(named)
+        if overflow:
+            tokens.append("...")
+        return "[" + ", ".join(tokens) + "]"
+    if not desc or desc == "Object":
+        tokens = [
+            f"{prop.get('name', '')}: {_render_property_preview(prop)}"
+            for prop in props
+        ]
+        if overflow:
+            tokens.append("...")
+        return "{" + ", ".join(tokens) + "}"
+    return str(desc)
 
 
 def _format_console_arg(raw: Any) -> Dict[str, Any]:
@@ -387,9 +570,31 @@ def _format_console_arg(raw: Any) -> Dict[str, Any]:
     if "value" in raw:
         return {"type": rtype, "value": raw["value"]}
     desc = raw.get("description")
+    preview = raw.get("preview")
+    if isinstance(preview, dict) and (
+        subtype == "array" or not desc or desc == "Object"
+    ):
+        return {"type": rtype, "preview": _render_object_preview(preview)}
     if isinstance(desc, str) and desc:
         return {"type": rtype, "preview": desc}
     return {"type": rtype, "preview": "JSHandle@object" if rtype == "object" else rtype}
+
+
+def _split_error_message(
+    header: str, *, default_name: str = "Error"
+) -> tuple[str, str]:
+    text = header
+    if text.startswith("Uncaught "):
+        text = text[len("Uncaught ") :]
+    if ": " in text:
+        cand_name, cand_msg = text.split(": ", 1)
+        if "\n" not in cand_name and " " not in cand_name:
+            return cand_name, cand_msg
+    if text.endswith(":") and "\n" not in text and " " not in text[:-1]:
+        return text[:-1], ""
+    if default_name and text == default_name:
+        return default_name, ""
+    return default_name or "Error", text
 
 
 def _extract_cdp_location(
@@ -491,6 +696,7 @@ class _PosixSpawnProcess:
         *,
         guardian_pid: Optional[int] = None,
         guardian_write_fd: int = -1,
+        session_marker: Optional[bytes] = None,
     ) -> None:
         self.pid = pid
         self.stderr = os.fdopen(stderr_fd, "rb", buffering=0) if stderr_fd >= 0 else None
@@ -499,6 +705,7 @@ class _PosixSpawnProcess:
         self._guardian_pid = guardian_pid
         self._guardian_write_fd = guardian_write_fd
         self._guardian_lock = threading.Lock()
+        self._session_marker = session_marker
 
     def close_guardian(self) -> None:
         with self._guardian_lock:
@@ -570,10 +777,10 @@ class _PosixSpawnProcess:
 
     def kill(self) -> None:
         if self.poll() is not None:
-            try:
-                os.killpg(self.pid, signal.SIGKILL)
-            except OSError:
-                pass
+            # Once the leader PID is reaped, never blindly SIGKILL pgid==pid:
+            # the OS may already have reused that PID/PGID for an unrelated process.
+            # Only signal verified surviving descendants of this launch.
+            self._kill_verified_group_survivors()
             return
         try:
             os.killpg(self.pid, signal.SIGKILL)
@@ -584,6 +791,31 @@ class _PosixSpawnProcess:
                 os.kill(self.pid, signal.SIGKILL)
             except OSError:
                 pass
+
+    def _kill_verified_group_survivors(self) -> None:
+        marker = self._session_marker
+        if not marker or not os.path.isdir("/proc"):
+            return
+        try:
+            entries = os.listdir("/proc")
+        except OSError:
+            return
+        for entry in entries:
+            if not entry.isdigit():
+                continue
+            candidate = int(entry)
+            if candidate == self.pid:
+                continue
+            try:
+                if os.getpgid(candidate) != self.pid:
+                    continue
+                with open(f"/proc/{candidate}/environ", "rb") as fh:
+                    env_bytes = fh.read()
+                if marker not in env_bytes:
+                    continue
+                os.kill(candidate, signal.SIGKILL)
+            except OSError:
+                continue
 
 
 def _dup_above_fd(fd: int, floor: int = 5) -> tuple[int, List[int]]:
@@ -642,6 +874,11 @@ class _ScreenshotNavInterrupted(Exception):
     Page.captureScreenshot before Chromium's old RenderWidgetHost replies."""
 
 
+class _SessionSwapped(Exception):
+    """Raised internally when a swapped-out top-level CDP session detaches while
+    the logical page remains alive on its replacement session."""
+
+
 def _normalize_cdp_cookie(c: Dict[str, Any]) -> Dict[str, Any]:
     raw_ss = c.get("sameSite")
     same_site = raw_ss if raw_ss in ("Strict", "Lax", "None") else "Lax"
@@ -673,6 +910,53 @@ def _normalize_cdp_cookie(c: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
+def _parse_raw_headers_text(headers_text: str) -> List[Dict[str, str]]:
+    """Parse raw HTTP/1.x response `headersText` into an ordered list of
+    `{"name", "value"}` entries, preserving repeated non-cookie headers."""
+    if not headers_text:
+        return []
+    lines = headers_text.replace("\r\n", "\n").split("\n")
+    out: List[Dict[str, str]] = []
+    start = 0
+    while start < len(lines) and not lines[start]:
+        start += 1
+    if start < len(lines) and lines[start].upper().startswith("HTTP/"):
+        start += 1
+    for line in lines[start:]:
+        if not line:
+            break
+        colon = line.find(":")
+        if colon <= 0:
+            continue
+        name = line[:colon].strip(" \t")
+        value = line[colon + 1 :].strip(" \t")
+        if name:
+            out.append({"name": name, "value": value})
+    return out
+
+
+def _merge_extra_headers(
+    extra_headers: Optional[List[Dict[str, str]]],
+    base_headers: List[Dict[str, str]],
+) -> List[Dict[str, str]]:
+    """Prefer authoritative raw `extra_headers` over `response.headers`,
+    supplementing any header names that appear only in `base_headers`."""
+    if not extra_headers:
+        return list(base_headers)
+    merged = list(extra_headers)
+    seen_names = {h["name"].lower() for h in merged}
+    for entry in base_headers:
+        if entry["name"].lower() not in seen_names:
+            merged.append(entry)
+    return merged
+
+
+def _non_negative_int(value: Any) -> Optional[int]:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return max(0, int(value))
+    return None
+
+
 class _RawPending:
     """Handle for an in-flight raw CDP command written via `_RawCDPPipe.send_async`."""
 
@@ -702,11 +986,13 @@ class _RawPending:
             if popped is not None and popped[4] is not None:
                 popped[4]()
             raise juggler_conn.ReplyTimeout(
-                f"{self.method} timed out after {timeout:.1f}s"
+                f"Timeout {round(float(timeout or 0.0) * 1000)}ms exceeded. {self.method} timed out"
             )
         kind, payload = self._box[0]
         if kind == "nav_interrupted":
             raise _ScreenshotNavInterrupted(str(payload or ""))
+        if kind == "session_swapped":
+            raise _SessionSwapped(str(payload or ""))
         if kind == "closed":
             raise juggler_conn.TargetClosedError(str(payload))
         if kind == "error":
@@ -714,6 +1000,8 @@ class _RawPending:
             err_data = payload.get("data")
             if err_data:
                 err_msg = f"{err_msg} ({err_data})"
+            if "Target crashed" in err_msg or "Page crashed" in err_msg:
+                raise juggler_conn.TargetClosedError("Page crashed")
             if any(
                 phrase in err_msg
                 for phrase in (
@@ -731,7 +1019,7 @@ class _RawPending:
 class _CDPPendingReply:
     """Juggler `PendingReply`-compatible handle returned by `CDPBridgeConnection.send_async`."""
 
-    __slots__ = ("_conn", "_raw_pending", "_transform", "_done", "_box")
+    __slots__ = ("_conn", "_raw_pending", "_transform", "_done", "_box", "_session")
 
     def __init__(
         self,
@@ -741,22 +1029,29 @@ class _CDPPendingReply:
         transform: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
         done: Optional[threading.Event] = None,
         box: Optional[List[Any]] = None,
+        session: Optional[str] = None,
     ) -> None:
         self._conn = conn
         self._raw_pending = raw_pending
         self._transform = transform
         self._done = done
         self._box = box
+        self._session = session
 
     def wait(self, timeout: Optional[float] = 30.0) -> tuple[Dict[str, Any], int]:
         if self._raw_pending is not None:
-            raw_res = self._raw_pending.wait(timeout=timeout)
+            try:
+                raw_res = self._raw_pending.wait(timeout=timeout)
+            except _SessionSwapped:
+                self._conn._raise_if_page_gone_or_crashed(self._session)
+                res = self._transform({}) if self._transform is not None else {}
+                return res, self._conn.delivered
             res = self._transform(raw_res) if self._transform is not None else {}
             return res, self._conn.delivered
         assert self._done is not None and self._box is not None
         if not self._done.wait(timeout=timeout):
             raise juggler_conn.ReplyTimeout(
-                f"Async CDP command timed out after {timeout:.1f}s"
+                f"Timeout {round(float(timeout or 0.0) * 1000)}ms exceeded. Async CDP command timed out"
             )
         ok, value = self._box[0]
         if not ok:
@@ -982,7 +1277,12 @@ class _RawCDPPipe:
         return len(matched)
 
     def fail_sessions_pending(
-        self, sessions: set[str], reason: str, *, closed: bool = False
+        self,
+        sessions: set[str],
+        reason: str,
+        *,
+        closed: bool = False,
+        swapped: bool = False,
     ) -> None:
         if not sessions:
             return
@@ -994,8 +1294,15 @@ class _RawCDPPipe:
                 if sid is not None and sid in sessions:
                     self._pending.pop(mid, None)
                     matched.append((done, box, on_done))
-        payload: Any = reason if closed else {"message": reason}
-        kind = "closed" if closed else "error"
+        if swapped:
+            kind = "session_swapped"
+            payload = reason
+        elif closed:
+            kind = "closed"
+            payload = reason
+        else:
+            kind = "error"
+            payload = {"message": reason}
         for done, box, on_done in matched:
             if not box:
                 box.append((kind, payload))
@@ -1060,6 +1367,10 @@ class _ContextState:
     download_options: Optional[Dict[str, Any]] = None
     # native -> (wrapped_script, ev_name)
     bindings: Dict[str, tuple[str, str]] = field(default_factory=dict)
+    # Per-context caller-explicit overrides (not inherited from session defaults).
+    explicit_timezone: bool = False
+    explicit_locale: bool = False
+    explicit_geolocation: bool = False
 
 
 @dataclass
@@ -1067,6 +1378,11 @@ class _PageSessionState:
     session_id: str
     target_id: str
     context_id: Optional[str]
+    # Active top-level CDP session/target ids (rebound on cross-process page swap while
+    # session_id/target_id stay immutable for Juggler PageDispatcher/Lifecycle/InjectedScript).
+    cdp_session_id: str = ""
+    active_target_id: str = ""
+    swapped_sessions: set[str] = field(default_factory=set)
     main_frame_id: str = ""
     dpr: float = 1.0
     intercepting: bool = False
@@ -1077,8 +1393,12 @@ class _PageSessionState:
     applied_js_disabled: Dict[str, bool] = field(default_factory=dict)
     applied_sw_bypass: Dict[str, bool] = field(default_factory=dict)
     applied_geolocation: Dict[str, Optional[Dict[str, Any]]] = field(default_factory=dict)
+    applied_worker_timezone: Dict[str, str] = field(default_factory=dict)
+    applied_worker_locale: Dict[str, str] = field(default_factory=dict)
+    applied_worker_accept_languages: Dict[str, str] = field(default_factory=dict)
     fetch_enabled_sessions: set[str] = field(default_factory=set)
     page_init_scripts: List[Dict[str, Any]] = field(default_factory=list)
+    page_extra_headers: Dict[str, str] = field(default_factory=dict)
     # native -> (wrapped_script, ev_name)
     page_bindings: Dict[str, tuple[str, str]] = field(default_factory=dict)
     installed_raw_bindings: Dict[str, set[str]] = field(default_factory=dict)
@@ -1109,12 +1429,23 @@ class _PageSessionState:
     committed_nav_loaders: set[str] = field(default_factory=set)
     # requestId -> exact Blink ResourceType ("Fetch" vs "XHR") from Network.requestWillBeSent
     req_types: Dict[str, str] = field(default_factory=dict)
+    # CDP requestId -> redirect hop counter & active Juggler requestId
+    redirect_counts: Dict[str, int] = field(default_factory=dict)
+    active_req_id: Dict[str, str] = field(default_factory=dict)
+    # Juggler requestId -> underlying CDP requestId (for Network.getResponseBody)
+    j_to_cdp_req_id: Dict[str, str] = field(default_factory=dict)
+    # Juggler requestId -> previous hop Juggler requestId (for redirectedFrom)
+    redirected_from: Dict[str, str] = field(default_factory=dict)
     sent_requests: set[str] = field(default_factory=set)
     unpaused_requests: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     deferred_paused: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     response_extra_headers: Dict[str, List[Dict[str, str]]] = field(default_factory=dict)
+    response_extra_headers_size: Dict[str, int] = field(default_factory=dict)
+    response_headers_sizes: Dict[str, int] = field(default_factory=dict)
+    response_base_headers: Dict[str, List[Dict[str, str]]] = field(default_factory=dict)
     responded_requests: set[str] = field(default_factory=set)
     finished_requests: set[str] = field(default_factory=set)
+    ignored_data_requests: set[str] = field(default_factory=set)
     completed_req_order: "collections.deque[str]" = field(
         default_factory=collections.deque
     )
@@ -1161,9 +1492,16 @@ class _PageSessionState:
     vp_mutating: bool = False
     vp_readers: int = 0
     ready_emitted: bool = False
+    main_nav_started: bool = False
     dialog_open: bool = False
     window_opened_seq: int = 0
     epoch: int = 0
+
+    def __post_init__(self) -> None:
+        if not self.cdp_session_id:
+            self.cdp_session_id = self.session_id
+        if not self.active_target_id:
+            self.active_target_id = self.target_id
 
 
 class CDPBridgeConnection(juggler_conn.EventListeners):
@@ -1200,6 +1538,7 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
             collections.OrderedDict()
         )
         self._pages: Dict[str, _PageSessionState] = {}
+        self._cdp_to_page: Dict[str, _PageSessionState] = {}
         self._child_to_page: Dict[str, _PageSessionState] = {}
         self._target_to_session: Dict[str, str] = {}
         self._target_init_errors: Dict[str, Exception] = {}
@@ -1219,6 +1558,7 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
         )
 
         self._ev_queue: "queue.Queue[Any]" = queue.Queue()
+        self._ev_worker_stopped = False
         self._ev_worker = threading.Thread(
             target=self._event_worker_loop, name="invpw-cdp-events", daemon=True
         )
@@ -1328,6 +1668,23 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
             and "LIBGL_ALWAYS_SOFTWARE" not in launch_env
         ):
             launch_env["LIBGL_ALWAYS_SOFTWARE"] = "1"
+        if proxy_auth:
+            proxy_auth_payload: Dict[str, str] = {
+                "username": proxy_auth.get("username") or "",
+                "password": proxy_auth.get("password") or "",
+            }
+            if proxy_server_arg:
+                proxy_auth_payload["server"] = proxy_server_arg
+            launch_env["INVISIBLE_CHROMIUM_PROXY_AUTH"] = json.dumps(
+                proxy_auth_payload
+            )
+        else:
+            launch_env.pop("INVISIBLE_CHROMIUM_PROXY_AUTH", None)
+        guardian_env = {
+            k: v
+            for k, v in launch_env.items()
+            if k != "INVISIBLE_CHROMIUM_PROXY_AUTH"
+        }
 
         c_read_fd, p_write_fd = os.pipe()
         p_read_fd, c_write_fd = os.pipe()
@@ -1371,7 +1728,7 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                     guardian_pid = os.posix_spawn(
                         "/bin/sh",
                         ["/bin/sh", "-c", g_script],
-                        launch_env,
+                        guardian_env,
                         file_actions=[
                             (os.POSIX_SPAWN_DUP2, lr_src, 0),
                             (os.POSIX_SPAWN_OPEN, 1, os.devnull, os.O_WRONLY, 0),
@@ -1397,11 +1754,20 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                             os.close(lr_src)
                         except OSError:
                             pass
+            tok = launch_env.get("INVPW_SESSION_TOKEN")
+            marker_bytes = (
+                f"INVPW_SESSION_TOKEN={tok}".encode("utf-8")
+                if tok
+                else f"INVISIBLE_CHROMIUM_PROFILE={launch_env['INVISIBLE_CHROMIUM_PROFILE']}".encode("utf-8")
+                if "INVISIBLE_CHROMIUM_PROFILE" in launch_env
+                else None
+            )
             proc: Any = _PosixSpawnProcess(
                 pid,
                 err_read_fd,
                 guardian_pid=guardian_pid,
                 guardian_write_fd=life_w,
+                session_marker=marker_bytes,
             )
             err_read_fd = -1
         except BaseException:
@@ -1470,7 +1836,112 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
             sid = state.frame_sessions.get(frame_id)
             if sid:
                 return sid
-        return state.session_id
+        return self._active_cdp_sid(state)
+
+    def _cdp_to_page_map(self) -> Dict[str, _PageSessionState]:
+        m = getattr(self, "_cdp_to_page", None)
+        if m is None:
+            m = {}
+            self._cdp_to_page = m
+        return m
+
+    @staticmethod
+    def _active_cdp_sid(state: _PageSessionState) -> str:
+        return state.cdp_session_id or state.session_id
+
+    def _cleanup_session_contexts_locked(
+        self,
+        state: _PageSessionState,
+        dead_sid: str,
+        *,
+        frame_id: Optional[str] = None,
+    ) -> List[str]:
+        """Remove execution-context mappings owned by `dead_sid` (optionally scoped
+        to `frame_id`) and return the Juggler executionContextIds to announce destroyed."""
+        destroyed: List[str] = []
+        seen: set[str] = set()
+
+        def _note(j_id: str) -> None:
+            if j_id and j_id not in seen:
+                seen.add(j_id)
+                destroyed.append(j_id)
+
+        def _drop_juggler_ctx(j_id: str, fid_hint: Optional[str] = None) -> None:
+            if j_id.startswith("caller:"):
+                state.caller_windows.pop(j_id, None)
+                state.caller_v8_contexts.pop(j_id, None)
+                state.caller_intrinsics.pop(j_id, None)
+                if fid_hint is not None:
+                    if state.caller_contexts.get(fid_hint) == j_id:
+                        state.caller_contexts.pop(fid_hint, None)
+                else:
+                    for fk, fv in list(state.caller_contexts.items()):
+                        if fv == j_id:
+                            state.caller_contexts.pop(fk, None)
+            else:
+                state.utility_v8_contexts.pop(j_id, None)
+                state.ctx_sessions.pop(j_id, None)
+                state.landing_ready.discard((dead_sid, j_id))
+                if fid_hint is not None:
+                    if state.utility_contexts.get(fid_hint) == j_id:
+                        state.utility_contexts.pop(fid_hint, None)
+                else:
+                    for fk, fv in list(state.utility_contexts.items()):
+                        if fv == j_id:
+                            state.utility_contexts.pop(fk, None)
+            _note(j_id)
+
+        if frame_id is not None:
+            old_util = state.utility_contexts.get(frame_id)
+            if old_util:
+                u_pair = state.utility_v8_contexts.get(old_util)
+                if u_pair is not None:
+                    u_sid, u_int = u_pair
+                else:
+                    try:
+                        u_sid, u_int = self._parse_util_ctx(state, old_util)
+                    except (ValueError, juggler_conn.ProtocolError):
+                        u_sid, u_int = None, None
+                if u_sid == dead_sid:
+                    if u_int is not None:
+                        state.utility_context_keys.discard((dead_sid, u_int))
+                        state.session_v8_to_juggler.pop((dead_sid, u_int), None)
+                    _drop_juggler_ctx(old_util, fid_hint=frame_id)
+            old_caller = state.caller_contexts.get(frame_id)
+            if old_caller:
+                c_pair = state.caller_v8_contexts.get(old_caller)
+                c_sid = c_pair[0] if c_pair is not None else state.frame_sessions.get(frame_id)
+                if c_sid == dead_sid:
+                    if c_pair is not None:
+                        state.main_world_to_frame.pop(c_pair, None)
+                        state.session_v8_to_juggler.pop(c_pair, None)
+                    for k, jv in list(state.session_v8_to_juggler.items()):
+                        if k[0] == dead_sid and jv == old_caller:
+                            state.session_v8_to_juggler.pop(k, None)
+                    _drop_juggler_ctx(old_caller, fid_hint=frame_id)
+            for k, v in list(state.main_world_to_frame.items()):
+                if k[0] == dead_sid and v == frame_id:
+                    state.main_world_to_frame.pop(k, None)
+            return destroyed
+
+        for k in [key for key in state.main_world_to_frame if key[0] == dead_sid]:
+            state.main_world_to_frame.pop(k, None)
+        for k in [key for key in state.utility_context_keys if key[0] == dead_sid]:
+            state.utility_context_keys.discard(k)
+        for k in [key for key in state.session_v8_to_juggler if key[0] == dead_sid]:
+            j_id = state.session_v8_to_juggler.pop(k, None)
+            if j_id:
+                _drop_juggler_ctx(j_id)
+        for uk, uv in list(state.utility_v8_contexts.items()):
+            if uv[0] == dead_sid:
+                _drop_juggler_ctx(uk)
+        for ck, cv in list(state.caller_v8_contexts.items()):
+            if cv[0] == dead_sid:
+                _drop_juggler_ctx(ck)
+        for fk, uv in list(state.utility_contexts.items()):
+            if state.ctx_sessions.get(uv) == dead_sid:
+                _drop_juggler_ctx(uv, fid_hint=fk)
+        return destroyed
 
     def _parse_util_ctx(
         self, state: _PageSessionState, ctx_id: str
@@ -1488,7 +1959,7 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
         if ":" in ctx_id:
             sid_part, int_part = ctx_id.rsplit(":", 1)
             return sid_part, int(int_part)
-        sid = state.ctx_sessions.get(ctx_id) or state.session_id
+        sid = state.ctx_sessions.get(ctx_id) or self._active_cdp_sid(state)
         return sid, int(ctx_id)
 
     def _is_execution_context_alive(
@@ -1547,7 +2018,7 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
             sid = state.obj_sessions.get(object_id)
             if sid:
                 return sid
-        return state.session_id
+        return self._active_cdp_sid(state)
 
     def _record_result_object(
         self, state: _PageSessionState, sid: str, obj: Optional[Dict[str, Any]]
@@ -1571,7 +2042,7 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                 with self._lock:
                     st = self._pages.get(session)
                     if st is not None:
-                        target_sid = st.obj_sessions.pop(oid, session)
+                        target_sid = st.obj_sessions.pop(oid, self._active_cdp_sid(st))
             self._raw.post(
                 "Runtime.releaseObject",
                 {"objectId": oid},
@@ -1579,7 +2050,13 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
             )
             return
         if method == "Page.stopScreencast":
-            self._raw.post("Page.stopScreencast", {}, session=session)
+            target_sid = session
+            if session:
+                with self._lock:
+                    st = self._pages.get(session)
+                    if st is not None:
+                        target_sid = self._active_cdp_sid(st)
+            self._raw.post("Page.stopScreencast", {}, session=target_sid)
             return
         if method == "Page.screencastFrameAck":
             if session:
@@ -1590,12 +2067,41 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                         if (st is not None and st.screencast_ack_ids)
                         else None
                     )
+                    target_sid = self._active_cdp_sid(st) if st is not None else session
                 if ack_id is not None:
                     self._raw.post(
                         "Page.screencastFrameAck",
                         {"sessionId": ack_id},
-                        session=session,
+                        session=target_sid,
                     )
+            return
+        if method == "Network.fulfillInterceptedRequest" and session and params:
+            net_id = params.get("requestId")
+            if net_id:
+                with self._lock:
+                    st = self._pages.get(session)
+                if st is not None:
+                    cdp_sid = self._active_cdp_sid(st)
+                    req_sid = st.paused_sessions.pop(
+                        net_id, st.req_sessions.get(net_id, cdp_sid)
+                    )
+                    fetch_id = st.paused_requests.pop(net_id, net_id)
+                    status_code = int(params.get("status") or 200)
+                    status_text = params.get("statusText")
+                    if not status_text:
+                        try:
+                            status_text = http.HTTPStatus(status_code).phrase
+                        except ValueError:
+                            status_text = "OK"
+                    fp: Dict[str, Any] = {
+                        "requestId": fetch_id,
+                        "responseCode": status_code,
+                        "responsePhrase": status_text,
+                        "responseHeaders": list(params.get("headers") or ()),
+                    }
+                    if params.get("base64body") is not None:
+                        fp["body"] = params["base64body"]
+                    self._raw.post("Fetch.fulfillRequest", fp, session=req_sid)
             return
         try:
             self.send(method, params, session=session, timeout=5.0)
@@ -1603,6 +2109,23 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
             pass
         except Exception as exc:
             self._record_bridge_error(f"post({method})", exc)
+
+    def peek_response_extra_headers(
+        self, session_id: Optional[str], request_id: str
+    ) -> Optional[List[Dict[str, str]]]:
+        """Return merged authoritative raw headers if `responseReceivedExtraInfo`
+        arrived after `responseReceived` and before `loadingFinished`."""
+        if not session_id or not request_id:
+            return None
+        with self._lock:
+            st = self._pages.get(session_id)
+        if st is None:
+            return None
+        extra = st.response_extra_headers.get(request_id)
+        if not extra:
+            return None
+        base = st.response_base_headers.get(request_id) or []
+        return _merge_extra_headers(extra, base)
 
     def _arm_mouse_landing(
         self,
@@ -1679,6 +2202,8 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                 )
         except (juggler_conn.TargetClosedError, juggler_conn.ProtocolError):
             return None
+        except _SessionSwapped:
+            return None
         return None
 
     def _read_mouse_landing(
@@ -1689,8 +2214,14 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
         if state.dialog_open or self._closed:
             return None
         with self._lock:
-            if state.session_id not in self._pages:
-                return None
+            page_closed = state.session_id not in self._pages
+            is_crashed = bool(state.crashed_sessions)
+        if page_closed:
+            if is_crashed:
+                raise juggler_conn.TargetClosedError("Page crashed")
+            raise juggler_conn.TargetClosedError(
+                "Target page, context or browser has been closed"
+            )
         if armed_info is None:
             return None
         util_sid, util_int, fid, nav_before, packed, j_ev_type, armed_wall_ms = armed_info
@@ -1712,7 +2243,21 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                 session=util_sid,
                 timeout=5.0,
             )
-        except (juggler_conn.TargetClosedError, juggler_conn.ProtocolError):
+        except juggler_conn.TargetClosedError:
+            with self._lock:
+                still_alive = (not self._closed) and (state.session_id in self._pages)
+                is_crashed = bool(state.crashed_sessions)
+            if not still_alive:
+                if is_crashed:
+                    raise juggler_conn.TargetClosedError("Page crashed")
+                raise juggler_conn.TargetClosedError(
+                    "Target page, context or browser has been closed"
+                )
+            return None
+        except _SessionSwapped:
+            self._raise_if_page_gone_or_crashed(state.session_id)
+            return None
+        except juggler_conn.ProtocolError:
             return None
         if state.dialog_open or state.nav_loaders.get(fid) != nav_before:
             return None
@@ -2055,9 +2600,10 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
         if session is not None:
             with self._lock:
                 st = self._pages.get(session)
-                is_crashed = st is not None and session in st.crashed_sessions
+                cdp_sid = self._active_cdp_sid(st) if st is not None else session
+                is_crashed = st is not None and cdp_sid in st.crashed_sessions
             if is_crashed:
-                raise juggler_conn.ProtocolError(f"{method}: Target crashed")
+                raise juggler_conn.TargetClosedError("Page crashed")
             needs_vp_guard = (
                 st is not None
                 and method in ("Page.dispatchMouseEvent", "Page.dispatchWheelEvent")
@@ -2071,17 +2617,20 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                         self._raw.send_async(
                             cdp_method,
                             cdp_params,
-                            session=session,
+                            session=cdp_sid,
                             on_done=release_vp,
                         )
                         if release_vp is not None
                         else self._raw.send_async(
-                            cdp_method, cdp_params, session=session
+                            cdp_method, cdp_params, session=cdp_sid
                         )
                     )
                     release_vp = None
                     return _CDPPendingReply(
-                        self, raw_pending=raw_handle, transform=transform
+                        self,
+                        raw_pending=raw_handle,
+                        transform=transform,
+                        session=session,
                     )
             finally:
                 if release_vp is not None:
@@ -2108,11 +2657,30 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
         self._ev_queue.put(("event", session_id, method, params))
 
     def _drain_event_barrier(self, timeout: Optional[float]) -> None:
-        if self._closed or threading.current_thread() is self._ev_worker:
+        worker = getattr(self, "_ev_worker", None)
+        if (
+            self._closed
+            or worker is None
+            or getattr(self, "_ev_worker_stopped", False)
+            or threading.current_thread() is worker
+            or not worker.is_alive()
+        ):
             return
         barrier = threading.Event()
         self._ev_queue.put(("barrier", barrier))
-        barrier.wait(timeout=timeout if timeout is not None else 5.0)
+        wait_s = 5.0 if timeout is None else max(0.05, min(float(timeout), 5.0))
+        deadline = time.monotonic() + wait_s
+        while not barrier.is_set():
+            if (
+                self._closed
+                or getattr(self, "_ev_worker_stopped", False)
+                or not worker.is_alive()
+            ):
+                return
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return
+            barrier.wait(timeout=min(rem, 0.2))
 
     def _on_pipe_closed(self) -> None:
         self._closed = True
@@ -2136,12 +2704,132 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                 state.req_loaders.pop(old_id, None)
                 state.req_types.pop(old_id, None)
                 state.req_sessions.pop(old_id, None)
+                state.j_to_cdp_req_id.pop(old_id, None)
+                state.redirected_from.pop(old_id, None)
                 state.unpaused_requests.pop(old_id, None)
                 state.deferred_paused.pop(old_id, None)
                 state.response_extra_headers.pop(old_id, None)
+                state.response_extra_headers_size.pop(old_id, None)
+                state.response_headers_sizes.pop(old_id, None)
+                state.response_base_headers.pop(old_id, None)
                 state.sent_requests.discard(old_id)
                 state.responded_requests.discard(old_id)
                 state.finished_requests.discard(old_id)
+
+    def _raise_if_page_gone_or_crashed(self, session_id: Optional[str]) -> _PageSessionState:
+        with self._lock:
+            st = self._pages.get(session_id) if session_id is not None else None
+            closed = self._closed or st is None
+            crashed = bool(
+                st is not None and self._active_cdp_sid(st) in st.crashed_sessions
+            )
+        if crashed:
+            raise juggler_conn.TargetClosedError("Page crashed")
+        if closed:
+            raise juggler_conn.TargetClosedError(
+                "Target page, context or browser has been closed"
+            )
+        assert st is not None
+        return st
+
+    @staticmethod
+    def _evict_attempted_auth(
+        state: _PageSessionState, *req_ids: Optional[str]
+    ) -> None:
+        if not state.attempted_auth:
+            return
+        prefixes = tuple(f"{rid}:" for rid in req_ids if rid)
+        if not prefixes:
+            return
+        state.attempted_auth.difference_update(
+            k for k in list(state.attempted_auth) if k.startswith(prefixes)
+        )
+
+    @staticmethod
+    def _juggler_req_id(
+        state: _PageSessionState, cdp_req_id: Optional[str]
+    ) -> Optional[str]:
+        if not cdp_req_id:
+            return cdp_req_id
+        return state.active_req_id.get(cdp_req_id, cdp_req_id)
+
+    @staticmethod
+    def _build_juggler_response(
+        state: _PageSessionState,
+        j_req_id: Optional[str],
+        resp: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        raw_headers = resp.get("headers") or {}
+        base_headers = [
+            {"name": k, "value": line}
+            for k, v in raw_headers.items()
+            if not str(k).startswith(":")
+            for line in str(v).split("\n")
+        ]
+        extra_headers = (
+            state.response_extra_headers.pop(j_req_id, None) if j_req_id else None
+        )
+        resp_headers_text = resp.get("headersText")
+        if (
+            not extra_headers
+            and isinstance(resp_headers_text, str)
+            and resp_headers_text
+        ):
+            extra_headers = _parse_raw_headers_text(resp_headers_text)
+        if extra_headers:
+            headers = _merge_extra_headers(extra_headers, base_headers)
+        else:
+            headers = base_headers
+            if j_req_id:
+                state.response_base_headers[j_req_id] = base_headers
+        for entry in headers:
+            if (
+                entry["name"].lower() == "content-disposition"
+                and entry["value"].strip().lower().startswith("attachment")
+                and j_req_id
+            ):
+                state.attachment_requests.add(j_req_id)
+        extra_hdr_size = (
+            state.response_extra_headers_size.pop(j_req_id, None) if j_req_id else None
+        )
+        if extra_hdr_size is not None:
+            resp_headers_size = extra_hdr_size
+        elif isinstance(resp_headers_text, str) and resp_headers_text:
+            resp_headers_size = len(
+                resp_headers_text.encode("latin-1", errors="replace")
+            )
+        else:
+            resp_headers_size = _non_negative_int(resp.get("encodedDataLength")) or 0
+        if j_req_id:
+            state.response_headers_sizes[j_req_id] = resp_headers_size
+        j_resp: Dict[str, Any] = {
+            "requestId": j_req_id,
+            "status": int(resp.get("status") or 0),
+            "statusText": resp.get("statusText") or "",
+            "headers": headers,
+            "fromServiceWorker": bool(resp.get("fromServiceWorker")),
+            "remoteIPAddress": resp.get("remoteIPAddress") or "",
+            "remotePort": int(resp.get("remotePort") or 0),
+            "protocolVersion": resp.get("protocol") or "",
+            "responseHeadersSize": resp_headers_size,
+        }
+        raw_sec = resp.get("securityDetails")
+        if isinstance(raw_sec, dict):
+            sec_details: Dict[str, Any] = {}
+            for str_key in ("issuer", "protocol", "subjectName"):
+                val = raw_sec.get(str_key)
+                if val is not None:
+                    sec_details[str_key] = str(val)
+            for num_key in ("validFrom", "validTo"):
+                val = raw_sec.get(num_key)
+                if val is not None and not isinstance(val, bool):
+                    try:
+                        sec_details[num_key] = float(val)
+                    except (TypeError, ValueError):
+                        pass
+            if sec_details:
+                j_resp["securityDetails"] = sec_details
+        return j_resp
 
     def _record_bridge_error(self, context: str, exc: BaseException) -> None:
         formatted = f"{context}: {type(exc).__name__}: {exc}"
@@ -2151,35 +2839,45 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
             traceback.print_exception(type(exc), exc, exc.__traceback__, file=sys.stderr)
 
     def _event_worker_loop(self) -> None:
-        while True:
-            item = self._ev_queue.get()
-            if item is None:
-                break
-            kind = item[0]
-            if kind == "barrier":
-                item[1].set()
-                continue
-            if kind == "flush_paused":
-                _, p_sid, net_id = item
-                with self._lock:
-                    st = self._pages.get(p_sid)
-                if st is not None and self._lookup_ctx(st.context_id) is not None:
-                    j_req = st.deferred_paused.pop(net_id, None)
-                    if j_req is not None and net_id not in st.sent_requests:
-                        if st.req_types.get(net_id):
-                            j_req["resourceType"] = st.req_types[net_id]
-                        if st.req_frames.get(net_id):
-                            j_req["frameId"] = st.req_frames[net_id][0]
-                        st.sent_requests.add(net_id)
-                        self.dispatch_event("Network.requestWillBeSent", j_req, p_sid)
-                continue
-            _, session_id, method, params = item
-            try:
-                self._handle_cdp_event(session_id, method, params)
-            except juggler_conn.TargetClosedError:
-                pass
-            except Exception as exc:
-                self._record_bridge_error(f"event({method})", exc)
+        try:
+            while True:
+                item = self._ev_queue.get()
+                if item is None:
+                    break
+                kind = item[0]
+                if kind == "barrier":
+                    item[1].set()
+                    continue
+                if kind == "flush_paused":
+                    _, p_sid, net_id = item
+                    with self._lock:
+                        st = self._pages.get(p_sid)
+                    if st is not None and self._lookup_ctx(st.context_id) is not None:
+                        j_req = st.deferred_paused.pop(net_id, None)
+                        if j_req is not None and net_id not in st.sent_requests:
+                            if st.req_types.get(net_id):
+                                j_req["resourceType"] = st.req_types[net_id]
+                            if st.req_frames.get(net_id):
+                                j_req["frameId"] = st.req_frames[net_id][0]
+                            st.sent_requests.add(net_id)
+                            self.dispatch_event("Network.requestWillBeSent", j_req, p_sid)
+                    continue
+                _, session_id, method, params = item
+                try:
+                    self._handle_cdp_event(session_id, method, params)
+                except juggler_conn.TargetClosedError:
+                    pass
+                except Exception as exc:
+                    self._record_bridge_error(f"event({method})", exc)
+        finally:
+            self._ev_worker_stopped = True
+            while True:
+                try:
+                    rem = self._ev_queue.get_nowait()
+                except queue.Empty:
+                    break
+                if isinstance(rem, tuple) and rem and rem[0] == "barrier":
+                    rem[1].set()
 
     # -- Context & Page Initialization ---------------------------------------
     def _disposed_cid_set(self) -> "collections.OrderedDict[str, None]":
@@ -2278,6 +2976,9 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
             if session_id:
                 if session_id in self._pages:
                     return self._pages[session_id]
+                cdp_map = self._cdp_to_page_map()
+                if session_id in cdp_map:
+                    return cdp_map[session_id]
                 if session_id in self._child_to_page:
                     return self._child_to_page[session_id]
             if frame_id:
@@ -2322,6 +3023,7 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                         session_id=session_id, target_id=target_id, context_id=cid
                     )
                     self._pages[session_id] = state
+                    self._cdp_to_page_map()[session_id] = state
                     self._target_to_session[target_id] = session_id
         if drop or ctx is None:
             if waiting_for_debugger:
@@ -2361,6 +3063,7 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
             )
             self._raw.post("Runtime.enable", {}, session=session_id)
             state.runtime_enabled_sessions.add(session_id)
+            self._raw.post("Log.enable", {}, session=session_id)
             self._ensure_utility_world_script(state, session_id, use_post=True)
             self._raw.post("Inspector.enable", session=session_id)
             self._raw.post(
@@ -2421,9 +3124,20 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                         session_id,
                     )
 
-            def _on_renderer_ready(_res: Dict[str, Any]) -> None:
-                if not is_inflight_popup and not state.ready_emitted:
-                    self._ev_queue.put(("ev", session_id, "__invpw.pageReady", {}))
+            def _on_renderer_ready(res: Dict[str, Any]) -> None:
+                self._ev_queue.put(
+                    (
+                        "ev",
+                        session_id,
+                        "__invpw.rendererReady",
+                        {
+                            "is_inflight_popup": is_inflight_popup,
+                            "init_nav_id": init_nav_id,
+                            "target_id": target_id,
+                            "frame_tree": (res or {}).get("frameTree") or {},
+                        },
+                    )
+                )
 
             self._raw.post("Runtime.runIfWaitingForDebugger", session=session_id)
             self._raw.post(
@@ -2447,6 +3161,7 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
         except juggler_conn.TargetClosedError:
             with self._lock:
                 self._pages.pop(session_id, None)
+                self._cdp_to_page_map().pop(session_id, None)
                 self._target_to_session.pop(target_id, None)
             if attached_emitted:
                 self.dispatch_event(
@@ -2469,6 +3184,7 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
             with self._lock:
                 self._target_init_errors[target_id] = exc
                 self._pages.pop(session_id, None)
+                self._cdp_to_page_map().pop(session_id, None)
                 self._target_to_session.pop(target_id, None)
             self._record_bridge_error(f"_init_attached_page({target_id})", exc)
             if attached_emitted:
@@ -2486,6 +3202,121 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                     pass
             try:
                 self._raw.post("Target.closeTarget", {"targetId": target_id})
+            except Exception:
+                pass
+
+    def _handle_page_session_swap(
+        self,
+        state: _PageSessionState,
+        child_sid: str,
+        target_info: Dict[str, Any],
+        *,
+        waiting_for_debugger: bool = True,
+    ) -> None:
+        """Rebind an existing top-level page onto a newly attached swapped CDP session
+        (e.g. COOP/COEP or cross-process BrowsingInstance swap) without creating a
+        duplicate PageDispatcher or disposing the existing one when the old session detaches."""
+        new_target_id = str(target_info.get("targetId") or state.active_target_id)
+        aborted_swap_reqs: List[str] = []
+        with self._lock:
+            if state.session_id not in self._pages:
+                if waiting_for_debugger:
+                    self._raw.post("Runtime.runIfWaitingForDebugger", session=child_sid)
+                return
+            ctx = self._lookup_ctx(state.context_id)
+            if ctx is None:
+                if waiting_for_debugger:
+                    self._raw.post("Runtime.runIfWaitingForDebugger", session=child_sid)
+                return
+            old_cdp_sid = self._active_cdp_sid(state)
+            if child_sid == old_cdp_sid:
+                if waiting_for_debugger:
+                    self._raw.post("Runtime.runIfWaitingForDebugger", session=child_sid)
+                return
+            state.swapped_sessions.add(old_cdp_sid)
+            state.cdp_session_id = child_sid
+            state.active_target_id = new_target_id
+            self._cdp_to_page_map()[child_sid] = state
+            if new_target_id:
+                self._target_to_session[new_target_id] = state.session_id
+            state.crashed_sessions.discard(old_cdp_sid)
+            state.crashed_sessions.discard(child_sid)
+            if state.main_frame_id:
+                state.frame_sessions[state.main_frame_id] = child_sid
+            if new_target_id:
+                state.frame_sessions[new_target_id] = child_sid
+            for fid, f_sid in list(state.frame_sessions.items()):
+                if f_sid == old_cdp_sid:
+                    state.frame_sessions[fid] = child_sid
+            self._cleanup_session_contexts_locked(state, old_cdp_sid)
+            for r_id in list(state.sent_requests):
+                if (
+                    r_id not in state.finished_requests
+                    and state.req_sessions.get(r_id) == old_cdp_sid
+                    and not (state.req_frames.get(r_id) or ("", False))[1]
+                ):
+                    state.finished_requests.add(r_id)
+                    state.sent_requests.discard(r_id)
+                    state.paused_requests.pop(r_id, None)
+                    state.paused_sessions.pop(r_id, None)
+                    state.response_extra_headers.pop(r_id, None)
+                    state.response_extra_headers_size.pop(r_id, None)
+                    state.response_headers_sizes.pop(r_id, None)
+                    state.response_base_headers.pop(r_id, None)
+                    self._note_request_completed(state, r_id)
+                    aborted_swap_reqs.append(r_id)
+
+        self.dispatch_event("Runtime.executionContextsCleared", {}, state.session_id)
+        for r_id in aborted_swap_reqs:
+            self.dispatch_event(
+                "Network.requestFailed",
+                {
+                    "requestId": r_id,
+                    "errorCode": "net::ERR_ABORTED",
+                    "responseEndTime": 0,
+                },
+                state.session_id,
+            )
+        with self._ctx_cv:
+            self._ctx_cv.notify_all()
+
+        try:
+            self._raw.post("Page.enable", session=child_sid)
+            self._raw.post(
+                "Page.setLifecycleEventsEnabled", {"enabled": True}, session=child_sid
+            )
+            self._raw.post("DOM.enable", session=child_sid)
+            self._raw.post(
+                "Network.enable",
+                _CDP_NETWORK_ENABLE_PARAMS,
+                session=child_sid,
+            )
+            self._raw.post("Runtime.enable", {}, session=child_sid)
+            state.runtime_enabled_sessions.add(child_sid)
+            self._raw.post("Log.enable", {}, session=child_sid)
+            self._ensure_utility_world_script(state, child_sid, use_post=True)
+            self._raw.post("Inspector.enable", session=child_sid)
+            self._raw.post(
+                "Target.setAutoAttach",
+                {"autoAttach": True, "waitForDebuggerOnStart": True, "flatten": True},
+                session=child_sid,
+            )
+            ctx = self._lookup_ctx(state.context_id)
+            if ctx is not None:
+                self._apply_ctx_to_session(
+                    state, ctx, child_sid, is_main=True, use_post=True
+                )
+            self._raw.post("Runtime.runIfWaitingForDebugger", session=child_sid)
+            if state.main_frame_id:
+                self._request_utility_world(state, state.main_frame_id, sid=child_sid)
+            if new_target_id and new_target_id != state.main_frame_id:
+                self._request_utility_world(state, new_target_id, sid=child_sid)
+        except juggler_conn.TargetClosedError:
+            pass
+        except Exception as exc:
+            self._record_bridge_error(f"_handle_page_session_swap({new_target_id})", exc)
+            try:
+                self._raw.post("Runtime.runIfWaitingForDebugger", session=child_sid)
             except Exception:
                 pass
 
@@ -2534,6 +3365,7 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
             )
             self._raw.post("Runtime.enable", {}, session=child_sid)
             state.runtime_enabled_sessions.add(child_sid)
+            self._raw.post("Log.enable", {}, session=child_sid)
             self._ensure_utility_world_script(state, child_sid, use_post=True)
             self._raw.post(
                 "Target.setAutoAttach",
@@ -2617,6 +3449,7 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                     session=child_sid,
                 )
             if ctx.timezone_id:
+                state.applied_worker_timezone[child_sid] = ctx.timezone_id
                 self._raw.post(
                     "Emulation.setTimezoneOverride",
                     {"timezoneId": ctx.timezone_id},
@@ -2625,6 +3458,7 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
             if ctx.locale:
                 primary_locale = ctx.locale.split(",")[0].strip()
                 if primary_locale:
+                    state.applied_worker_locale[child_sid] = primary_locale
                     self._raw.post(
                         "Emulation.setLocaleOverride",
                         {"locale": primary_locale},
@@ -2632,18 +3466,24 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                     )
             ua_params = self._build_ua_override_params(ctx)
             if ua_params is not None:
+                if ctx.accept_languages:
+                    state.applied_worker_accept_languages[child_sid] = ctx.accept_languages
                 self._raw.post(
                     "Emulation.setUserAgentOverride",
                     ua_params,
                     session=child_sid,
                 )
-            if ctx.extra_headers:
+            merged_worker_headers = _merge_extra_http_headers(
+                ctx.extra_headers, state.page_extra_headers
+            )
+            if merged_worker_headers:
                 state.had_extra_headers.add(child_sid)
                 self._raw.post(
                     "Network.setExtraHTTPHeaders",
-                    {"headers": dict(ctx.extra_headers)},
+                    {"headers": merged_worker_headers},
                     session=child_sid,
                 )
+            self._sync_fetch_domain(state, ctx, sid=child_sid, use_post=True)
             self._raw.post(
                 "Target.setAutoAttach",
                 {"autoAttach": True, "waitForDebuggerOnStart": True, "flatten": True},
@@ -2816,7 +3656,7 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
         *,
         use_post: bool = False,
     ) -> None:
-        sessions = [sid] if sid else [state.session_id, *list(state.child_sessions)]
+        sessions = [sid] if sid else [self._active_cdp_sid(state), *list(state.child_sessions)]
         for s in sessions:
             if s not in state.runtime_enabled_sessions:
                 if use_post:
@@ -2843,7 +3683,7 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
         for fid, caller_ctx in list(state.caller_contexts.items()):
             try:
                 frame_sid = self._session_for_frame(state, fid)
-                if fid == state.main_frame_id or frame_sid != state.session_id:
+                if fid == state.main_frame_id or frame_sid != self._active_cdp_sid(state):
                     self._raw.send(
                         "Runtime.evaluate",
                         {"expression": script, "returnByValue": True},
@@ -2892,7 +3732,7 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
     def _apply_ctx_to_page(
         self, state: _PageSessionState, ctx: _ContextState
     ) -> None:
-        self._apply_ctx_to_session(state, ctx, state.session_id, is_main=True)
+        self._apply_ctx_to_session(state, ctx, self._active_cdp_sid(state), is_main=True)
         for child_sid in list(state.child_sessions):
             try:
                 self._apply_ctx_to_session(state, ctx, child_sid, is_main=False)
@@ -2900,14 +3740,37 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                 pass
         for w_sid in list(state.worker_sessions):
             try:
-                if ctx.extra_headers or w_sid in state.had_extra_headers:
-                    if ctx.extra_headers:
+                if ctx.timezone_id and state.applied_worker_timezone.get(w_sid) != ctx.timezone_id:
+                    self._push_timezone_override(w_sid, ctx.timezone_id, use_post=False)
+                    state.applied_worker_timezone[w_sid] = ctx.timezone_id
+                if ctx.locale:
+                    primary_locale = ctx.locale.split(",")[0].strip()
+                    if primary_locale and state.applied_worker_locale.get(w_sid) != primary_locale:
+                        self._push_locale_override(w_sid, primary_locale, use_post=False)
+                        state.applied_worker_locale[w_sid] = primary_locale
+                if (
+                    ctx.accept_languages
+                    and state.applied_worker_accept_languages.get(w_sid) != ctx.accept_languages
+                ):
+                    ua_params = self._build_ua_override_params(ctx)
+                    if ua_params is not None:
+                        self._raw.send(
+                            "Emulation.setUserAgentOverride",
+                            ua_params,
+                            session=w_sid,
+                        )
+                        state.applied_worker_accept_languages[w_sid] = ctx.accept_languages
+                merged_w_headers = _merge_extra_http_headers(
+                    ctx.extra_headers, state.page_extra_headers
+                )
+                if merged_w_headers or w_sid in state.had_extra_headers:
+                    if merged_w_headers:
                         state.had_extra_headers.add(w_sid)
                     else:
                         state.had_extra_headers.discard(w_sid)
                     self._raw.post(
                         "Network.setExtraHTTPHeaders",
-                        {"headers": dict(ctx.extra_headers)},
+                        {"headers": merged_w_headers},
                         session=w_sid,
                     )
                 if ctx.offline != state.applied_offline.get(w_sid, False):
@@ -3012,40 +3875,11 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                     metrics["screenHeight"] = int(sc["height"])
                 _emit("Emulation.setDeviceMetricsOverride", metrics)
         if ctx.timezone_id:
-            if use_post:
-                self._raw.post(
-                    "Emulation.setTimezoneOverride",
-                    {"timezoneId": ctx.timezone_id},
-                    session=sid,
-                )
-            else:
-                try:
-                    self._raw.send(
-                        "Emulation.setTimezoneOverride",
-                        {"timezoneId": ctx.timezone_id},
-                        session=sid,
-                    )
-                except juggler_conn.ProtocolError as exc:
-                    if "Timezone override is already in effect" not in str(exc):
-                        raise
+            self._push_timezone_override(sid, ctx.timezone_id, use_post=use_post)
         if ctx.locale:
             primary_locale = ctx.locale.split(",")[0].strip()
             if primary_locale:
-                if use_post:
-                    self._raw.post(
-                        "Emulation.setLocaleOverride",
-                        {"locale": primary_locale},
-                        session=sid,
-                    )
-                else:
-                    try:
-                        self._raw.send(
-                            "Emulation.setLocaleOverride",
-                            {"locale": primary_locale},
-                            session=sid,
-                        )
-                    except juggler_conn.ProtocolError:
-                        pass
+                self._push_locale_override(sid, primary_locale, use_post=use_post)
         ua_params = self._build_ua_override_params(ctx)
         if ua_params is not None:
             _emit("Emulation.setUserAgentOverride", ua_params)
@@ -3073,12 +3907,15 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                         }
                     )
             _emit("Emulation.setEmulatedMedia", {"features": features})
-        if ctx.extra_headers or sid in state.had_extra_headers:
-            if ctx.extra_headers:
+        merged_headers = _merge_extra_http_headers(
+            ctx.extra_headers, state.page_extra_headers
+        )
+        if merged_headers or sid in state.had_extra_headers:
+            if merged_headers:
                 state.had_extra_headers.add(sid)
             else:
                 state.had_extra_headers.discard(sid)
-            _emit("Network.setExtraHTTPHeaders", {"headers": dict(ctx.extra_headers)})
+            _emit("Network.setExtraHTTPHeaders", {"headers": merged_headers})
         if ctx.offline != state.applied_offline.get(sid, False):
             state.applied_offline[sid] = ctx.offline
             _emit(
@@ -3139,6 +3976,86 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
         self._sync_doc_scripts(state, ctx, sid=sid, use_post=use_post)
         self._sync_fetch_domain(state, ctx, sid=sid, use_post=use_post)
 
+    def _push_timezone_override(
+        self, sid: str, timezone_id: str, *, use_post: bool = False
+    ) -> None:
+        if use_post:
+            self._raw.post(
+                "Emulation.setTimezoneOverride",
+                {"timezoneId": timezone_id},
+                session=sid,
+            )
+            return
+        try:
+            self._raw.send(
+                "Emulation.setTimezoneOverride",
+                {"timezoneId": timezone_id},
+                session=sid,
+            )
+        except juggler_conn.ProtocolError as exc:
+            if "Timezone override is already in effect" in str(exc):
+                self._raw.send(
+                    "Emulation.setTimezoneOverride",
+                    {"timezoneId": ""},
+                    session=sid,
+                )
+                self._raw.send(
+                    "Emulation.setTimezoneOverride",
+                    {"timezoneId": timezone_id},
+                    session=sid,
+                )
+            else:
+                raise
+
+    def _push_locale_override(
+        self, sid: str, primary_locale: str, *, use_post: bool = False
+    ) -> None:
+        if use_post:
+            self._raw.post(
+                "Emulation.setLocaleOverride",
+                {"locale": primary_locale},
+                session=sid,
+            )
+            return
+        try:
+            self._raw.send(
+                "Emulation.setLocaleOverride",
+                {"locale": primary_locale},
+                session=sid,
+            )
+        except juggler_conn.ProtocolError as exc:
+            if "Locale override is already in effect" in str(exc):
+                self._raw.send(
+                    "Emulation.setLocaleOverride",
+                    {"locale": ""},
+                    session=sid,
+                )
+                self._raw.send(
+                    "Emulation.setLocaleOverride",
+                    {"locale": primary_locale},
+                    session=sid,
+                )
+            else:
+                raise
+
+    def set_context_explicit_overrides(
+        self,
+        context_id: Optional[str],
+        *,
+        timezone: Optional[bool] = None,
+        locale: Optional[bool] = None,
+        geolocation: Optional[bool] = None,
+    ) -> None:
+        ctx = self._lookup_ctx(context_id)
+        if ctx is None:
+            return
+        if timezone is not None:
+            ctx.explicit_timezone = bool(timezone)
+        if locale is not None:
+            ctx.explicit_locale = bool(locale)
+        if geolocation is not None:
+            ctx.explicit_geolocation = bool(geolocation)
+
     def _sync_doc_scripts(
         self,
         state: _PageSessionState,
@@ -3147,7 +4064,7 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
         *,
         use_post: bool = False,
     ) -> None:
-        sessions = [sid] if sid else [state.session_id, *list(state.child_sessions)]
+        sessions = [sid] if sid else [self._active_cdp_sid(state), *list(state.child_sessions)]
         for s in sessions:
             self._ensure_utility_world_script(state, s, use_post=use_post)
             installed_list = state.installed_doc_scripts.setdefault(s, [])
@@ -3229,7 +4146,15 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
         effective_proxy_auth = self._effective_proxy_auth(ctx)
         needs_auth = bool(effective_proxy_auth or ctx.http_credentials)
         needs_intercept = bool(state.intercepting or ctx.intercepting)
-        sessions = [sid] if sid else [state.session_id, *list(state.child_sessions)]
+        sessions = (
+            [sid]
+            if sid
+            else [
+                self._active_cdp_sid(state),
+                *list(state.child_sessions),
+                *list(state.worker_sessions),
+            ]
+        )
         for s in sessions:
             if needs_intercept or needs_auth:
                 fetch_params = {
@@ -3287,7 +4212,7 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                     return str(fid)
         except (juggler_conn.TargetClosedError, juggler_conn.ProtocolError):
             pass
-        if sid != state.session_id:
+        if sid != self._active_cdp_sid(state):
             for fid, f_sid in state.frame_sessions.items():
                 if f_sid == sid:
                     return fid
@@ -3303,10 +4228,33 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
             t_type = info.get("type")
             waiting = bool(params.get("waitingForDebugger"))
             if t_type == "page" and child_sid:
+                if info.get("subtype") == "prerender":
+                    if waiting:
+                        self._raw.post(
+                            "Runtime.runIfWaitingForDebugger", session=child_sid
+                        )
+                    return
                 if not self._adopt_started:
                     self._initial_blank_targets.add(info["targetId"])
                     if waiting:
                         self._raw.post("Runtime.runIfWaitingForDebugger", session=child_sid)
+                    return
+                swap_state: Optional[_PageSessionState] = None
+                target_id = info.get("targetId") or ""
+                with self._lock:
+                    if session_id:
+                        swap_state = (
+                            self._pages.get(session_id)
+                            or self._cdp_to_page_map().get(session_id)
+                        )
+                    if swap_state is None and target_id:
+                        existing_psid = self._target_to_session.get(target_id)
+                        if existing_psid:
+                            swap_state = self._pages.get(existing_psid)
+                if swap_state is not None:
+                    self._handle_page_session_swap(
+                        swap_state, child_sid, info, waiting_for_debugger=waiting
+                    )
                     return
                 self._init_attached_page(
                     child_sid, info, waiting_for_debugger=waiting
@@ -3323,13 +4271,77 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
             child_sid = params.get("sessionId")
             aborted_worker_reqs: List[tuple[str, str]] = []
             flushed_paused: List[tuple[str, Dict[str, Any]]] = []
+            destroyed_ctx_ids: List[tuple[str, str]] = []
             detached_sids: set[str] = set()
+            st: Optional[_PageSessionState] = None
+            was_swapped = False
             if child_sid:
                 detached_sids.add(child_sid)
                 with self._lock:
-                    st = self._pages.pop(child_sid, None)
-                    if st:
-                        self._target_to_session.pop(st.target_id, None)
+                    cdp_map = self._cdp_to_page_map()
+                    cand = cdp_map.get(child_sid) or self._pages.get(child_sid)
+                    if cand is not None and child_sid != self._active_cdp_sid(cand):
+                        # Swapped-out old top-level CDP session: clean up only its own
+                        # per-session bookkeeping without disposing the live page.
+                        was_swapped = True
+                        cand.swapped_sessions.discard(child_sid)
+                        cdp_map.pop(child_sid, None)
+                        cand.crashed_sessions.discard(child_sid)
+                        cand.had_extra_headers.discard(child_sid)
+                        cand.applied_offline.pop(child_sid, None)
+                        cand.applied_cache_disabled.pop(child_sid, None)
+                        cand.applied_ignore_https.pop(child_sid, None)
+                        cand.applied_bypass_csp.pop(child_sid, None)
+                        cand.applied_js_disabled.pop(child_sid, None)
+                        cand.applied_sw_bypass.pop(child_sid, None)
+                        cand.applied_geolocation.pop(child_sid, None)
+                        cand.fetch_enabled_sessions.discard(child_sid)
+                        cand.runtime_enabled_sessions.discard(child_sid)
+                        cand.utility_world_sessions.discard(child_sid)
+                        cand.installed_doc_scripts.pop(child_sid, None)
+                        cand.installed_raw_bindings.pop(child_sid, None)
+                        for p_net_id in [
+                            nid
+                            for nid, sid in list(cand.paused_sessions.items())
+                            if sid == child_sid
+                        ]:
+                            cand.paused_sessions.pop(p_net_id, None)
+                            cand.paused_requests.pop(p_net_id, None)
+                        for r_id in list(cand.sent_requests):
+                            if (
+                                r_id not in cand.finished_requests
+                                and cand.req_sessions.get(r_id) == child_sid
+                                and not (cand.req_frames.get(r_id) or ("", False))[1]
+                            ):
+                                cand.finished_requests.add(r_id)
+                                cand.sent_requests.discard(r_id)
+                                cand.response_extra_headers.pop(r_id, None)
+                                cand.response_extra_headers_size.pop(r_id, None)
+                                cand.response_headers_sizes.pop(r_id, None)
+                                cand.response_base_headers.pop(r_id, None)
+                                self._note_request_completed(cand, r_id)
+                                aborted_worker_reqs.append((cand.session_id, r_id))
+                        for j_id in self._cleanup_session_contexts_locked(cand, child_sid):
+                            destroyed_ctx_ids.append((cand.session_id, j_id))
+                        active_sid = self._active_cdp_sid(cand)
+                        for fid, f_sid in list(cand.frame_sessions.items()):
+                            if f_sid == child_sid:
+                                cand.frame_sessions[fid] = active_sid
+                    elif cand is not None:
+                        st = self._pages.pop(cand.session_id, None) or cand
+                        cdp_map.pop(child_sid, None)
+                        cdp_map.pop(st.session_id, None)
+                        for old_s in list(st.swapped_sessions):
+                            cdp_map.pop(old_s, None)
+                            detached_sids.add(old_s)
+                        st.swapped_sessions.clear()
+                        if self._target_to_session.get(st.target_id) == st.session_id:
+                            self._target_to_session.pop(st.target_id, None)
+                        if (
+                            st.active_target_id
+                            and self._target_to_session.get(st.active_target_id) == st.session_id
+                        ):
+                            self._target_to_session.pop(st.active_target_id, None)
                         for sub_sid in [
                             *list(st.child_sessions),
                             *list(st.worker_sessions),
@@ -3377,42 +4389,35 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                             parent_st.utility_world_sessions.discard(child_sid)
                             parent_st.installed_doc_scripts.pop(child_sid, None)
                             parent_st.installed_raw_bindings.pop(child_sid, None)
-                            for k in [
-                                key
-                                for key in parent_st.main_world_to_frame
-                                if key[0] == child_sid
-                            ]:
-                                parent_st.main_world_to_frame.pop(k, None)
-                            for k in [
-                                key
-                                for key in parent_st.utility_context_keys
-                                if key[0] == child_sid
-                            ]:
-                                parent_st.utility_context_keys.discard(k)
-                            for k in [
-                                key
-                                for key in parent_st.session_v8_to_juggler
-                                if key[0] == child_sid
-                            ]:
-                                j_id = parent_st.session_v8_to_juggler.pop(k, None)
-                                if j_id:
-                                    parent_st.utility_v8_contexts.pop(j_id, None)
-                                    parent_st.ctx_sessions.pop(j_id, None)
-                                    parent_st.landing_ready.discard((child_sid, j_id))
-                            for uk, uv in list(parent_st.utility_v8_contexts.items()):
-                                if uv[0] == child_sid:
-                                    parent_st.utility_v8_contexts.pop(uk, None)
-                                    parent_st.ctx_sessions.pop(uk, None)
+                            for j_id in self._cleanup_session_contexts_locked(parent_st, child_sid):
+                                destroyed_ctx_ids.append((parent_st.session_id, j_id))
+                            active_parent_sid = self._active_cdp_sid(parent_st)
                             for fid, f_sid in list(parent_st.frame_sessions.items()):
                                 if f_sid == child_sid:
-                                    parent_st.frame_sessions[fid] = parent_st.session_id
-                self._raw.fail_sessions_pending(
-                    detached_sids, "Target closed", closed=True
-                )
+                                    parent_st.frame_sessions[fid] = active_parent_sid
+                if was_swapped:
+                    try:
+                        self._raw.fail_sessions_pending(
+                            detached_sids, "Session swapped", swapped=True
+                        )
+                    except TypeError:
+                        self._raw.fail_sessions_pending(
+                            detached_sids, "Session swapped", closed=False
+                        )
+                else:
+                    self._raw.fail_sessions_pending(
+                        detached_sids, "Target closed", closed=True
+                    )
                 if st:
                     self._abort_page_paused_requests(st, clear_tracking=True)
                 with self._ctx_cv:
                     self._ctx_cv.notify_all()
+                for p_sid, dead_ctx in destroyed_ctx_ids:
+                    self.dispatch_event(
+                        "Runtime.executionContextDestroyed",
+                        {"executionContextId": dead_ctx},
+                        p_sid,
+                    )
                 for p_sid, d_req in flushed_paused:
                     self.dispatch_event("Network.requestWillBeSent", d_req, p_sid)
                 for p_sid, r_id in aborted_worker_reqs:
@@ -3428,7 +4433,7 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                 if st:
                     self.dispatch_event(
                         "Browser.detachedFromTarget",
-                        {"sessionId": child_sid, "targetId": st.target_id},
+                        {"sessionId": st.session_id, "targetId": st.target_id},
                         None,
                     )
             return
@@ -3485,11 +4490,16 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
         if not session_id:
             return
         with self._lock:
-            state = self._pages.get(session_id) or self._child_to_page.get(session_id)
+            state = (
+                self._cdp_to_page_map().get(session_id)
+                or self._pages.get(session_id)
+                or self._child_to_page.get(session_id)
+            )
         if state is None:
             return
         raw_sid = session_id
         page_sid = state.session_id
+        active_cdp_sid = self._active_cdp_sid(state)
 
         if method == "__invpw.pageReady":
             if not state.ready_emitted:
@@ -3497,18 +4507,80 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                 self.dispatch_event("Page.ready", {}, page_sid)
             return
 
+        if method == "__invpw.rendererReady":
+            if state.ready_emitted:
+                return
+            if not params.get("is_inflight_popup"):
+                state.ready_emitted = True
+                self.dispatch_event("Page.ready", {}, page_sid)
+                return
+            if not state.main_nav_started:
+                frame = (params.get("frame_tree") or {}).get("frame") or {}
+                frame_url = (frame.get("url") or "") + (frame.get("urlFragment") or "")
+                if frame_url in ("", "about:blank", "about:blank#blocked"):
+                    resolved_url = frame_url or "about:blank"
+                    fid = (
+                        frame.get("id")
+                        or params.get("target_id")
+                        or state.main_frame_id
+                    )
+                    nav_id = (
+                        frame.get("loaderId")
+                        or params.get("init_nav_id")
+                        or f"init-{fid}"
+                    )
+                    state.nav_loaders[fid] = nav_id
+                    state.committed_nav_loaders.add(nav_id)
+                    self.dispatch_event(
+                        "Page.navigationCommitted",
+                        {
+                            "frameId": fid,
+                            "navigationId": nav_id,
+                            "url": resolved_url,
+                            "name": frame.get("name") or "",
+                        },
+                        page_sid,
+                    )
+                    for ev_name in ("DOMContentLoaded", "load"):
+                        self.dispatch_event(
+                            "Page.eventFired",
+                            {"frameId": fid, "name": ev_name},
+                            page_sid,
+                        )
+                    state.ready_emitted = True
+                    self.dispatch_event("Page.ready", {}, page_sid)
+            return
+
+        if method in (
+            "Page.frameStartedLoading",
+            "Page.frameRequestedNavigation",
+            "Page.frameStartedNavigating",
+        ):
+            fid = params.get("frameId") or ""
+            if raw_sid == active_cdp_sid and (not fid or fid == state.main_frame_id):
+                req_url = str(params.get("url") or "")
+                if method == "Page.frameStartedLoading" or req_url not in (
+                    "",
+                    "about:blank",
+                    "about:blank#blocked",
+                ):
+                    state.main_nav_started = True
+            return
+
         if method == "Inspector.targetCrashed":
-            if raw_sid == page_sid:
+            if raw_sid in state.swapped_sessions and raw_sid != active_cdp_sid:
+                return
+            if raw_sid == active_cdp_sid:
                 with self._lock:
                     state.held_key_modifiers.clear()
                     dead_sids = {
-                        page_sid,
+                        active_cdp_sid,
                         *list(state.child_sessions),
                         *list(state.worker_sessions),
                     }
                     state.crashed_sessions.update(dead_sids)
                     aborted_navs = list(state.nav_loaders.items())
-                self._raw.fail_sessions_pending(dead_sids, "Target crashed")
+                self._raw.fail_sessions_pending(dead_sids, "Page crashed", closed=True)
                 with self._ctx_cv:
                     self._ctx_cv.notify_all()
                 for fid, nav_id in aborted_navs:
@@ -3526,7 +4598,7 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
             else:
                 with self._lock:
                     state.crashed_sessions.add(raw_sid)
-                self._raw.fail_sessions_pending({raw_sid}, "Target crashed")
+                self._raw.fail_sessions_pending({raw_sid}, "Page crashed", closed=True)
                 with self._ctx_cv:
                     self._ctx_cv.notify_all()
             return
@@ -3763,10 +4835,10 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                     {"executionContextId": j_id},
                     page_sid,
                 )
-            if raw_sid == page_sid:
+            if raw_sid == active_cdp_sid:
                 abort_ss = getattr(self._raw, "abort_pending_screenshots", None)
                 if abort_ss is not None:
-                    abort_ss(page_sid)
+                    abort_ss(active_cdp_sid)
             return
 
         if method == "Runtime.consoleAPICalled":
@@ -3785,6 +4857,36 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
             )
             return
 
+        if method == "Log.entryAdded":
+            entry = params.get("entry") or {}
+            level = str(entry.get("level") or "info")
+            c_type = {
+                "verbose": "debug",
+                "info": "info",
+                "warning": "warning",
+                "error": "error",
+            }.get(level, "log")
+            text = str(entry.get("text") or "")
+            raw_args = entry.get("args") or ()
+            if text:
+                c_args = [{"type": "string", "value": text}]
+            elif raw_args:
+                c_args = [_format_console_arg(a) for a in raw_args]
+            else:
+                c_args = []
+            loc = _extract_cdp_location(
+                entry.get("stackTrace"),
+                fallback_url=str(entry.get("url") or ""),
+                fallback_line=int(entry.get("lineNumber") or 0),
+                fallback_col=0,
+            )
+            self.dispatch_event(
+                "Runtime.console",
+                {"type": c_type, "args": c_args, "location": loc},
+                page_sid,
+            )
+            return
+
         if method == "Runtime.exceptionThrown":
             exc_details = params.get("exceptionDetails") or {}
             ctx_raw = exc_details.get("executionContextId")
@@ -3792,16 +4894,42 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                 return
             exc_obj = exc_details.get("exception") or {}
             desc = exc_obj.get("description")
+            default_name = str(exc_obj.get("className") or "Error")
             if isinstance(desc, str) and desc:
                 lines = desc.splitlines()
-                msg_line = lines[0] if lines else "Error"
-                stack_str = "\n".join(lines[1:]) if len(lines) > 1 else ""
+                first_frame_idx = len(lines)
+                for idx, line in enumerate(lines):
+                    if idx > 0 and re.match(r"^\s+at\s", line):
+                        first_frame_idx = idx
+                        break
+                header = "\n".join(lines[:first_frame_idx]) if lines else "Error"
+                err_name, err_msg = _split_error_message(
+                    header, default_name=default_name
+                )
+                stack_str = desc
             elif "value" in exc_obj:
-                msg_line = str(exc_obj["value"])
+                err_name = "Error"
+                err_msg = str(exc_obj["value"])
                 stack_str = ""
             else:
-                msg_line = str(exc_details.get("text") or "Error")
-                stack_str = ""
+                raw_text = str(exc_details.get("text") or "Error")
+                err_name, err_msg = _split_error_message(
+                    raw_text, default_name=default_name
+                )
+                call_frames = (exc_details.get("stackTrace") or {}).get("callFrames") or []
+                if call_frames:
+                    stack_lines = [raw_text]
+                    for cf in call_frames:
+                        if not isinstance(cf, dict):
+                            continue
+                        fn = str(cf.get("functionName") or "<anonymous>")
+                        url = str(cf.get("url") or "")
+                        line_no = int(cf.get("lineNumber") or 0) + 1
+                        col_no = int(cf.get("columnNumber") or 0) + 1
+                        stack_lines.append(f"    at {fn} ({url}:{line_no}:{col_no})")
+                    stack_str = "\n".join(stack_lines)
+                else:
+                    stack_str = ""
             loc = _extract_cdp_location(
                 exc_details.get("stackTrace"),
                 fallback_url=str(exc_details.get("url") or ""),
@@ -3810,7 +4938,12 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
             )
             self.dispatch_event(
                 "Page.uncaughtError",
-                {"message": msg_line, "stack": stack_str, "location": loc},
+                {
+                    "name": err_name,
+                    "message": err_msg,
+                    "stack": stack_str,
+                    "location": loc,
+                },
                 page_sid,
             )
             return
@@ -3931,6 +5064,16 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
         if method == "Page.frameDetached":
             fid = params["frameId"]
             if params.get("reason") == "swap":
+                with self._lock:
+                    destroyed = self._cleanup_session_contexts_locked(
+                        state, raw_sid, frame_id=fid
+                    )
+                for dead_ctx in destroyed:
+                    self.dispatch_event(
+                        "Runtime.executionContextDestroyed",
+                        {"executionContextId": dead_ctx},
+                        page_sid,
+                    )
                 return
             old_util = state.utility_contexts.pop(fid, None)
             if old_util:
@@ -3969,8 +5112,10 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
             nav_id = frame.get("loaderId") or f"nav-{fid}-{state.epoch}"
             state.nav_loaders[fid] = nav_id
             state.committed_nav_loaders.add(nav_id)
-            if not frame.get("parentId") and raw_sid == page_sid:
+            if not frame.get("parentId") and raw_sid == active_cdp_sid:
                 state.main_frame_id = fid
+            with self._ctx_cv:
+                self._ctx_cv.notify_all()
             frame_url = (frame.get("url") or "") + (frame.get("urlFragment") or "")
             self.dispatch_event(
                 "Page.navigationCommitted",
@@ -3982,13 +5127,52 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                 },
                 page_sid,
             )
-            if not frame.get("parentId") and raw_sid == page_sid:
+            if not frame.get("parentId") and raw_sid == active_cdp_sid:
                 abort_ss = getattr(self._raw, "abort_pending_screenshots", None)
                 if abort_ss is not None:
-                    abort_ss(page_sid)
+                    abort_ss(active_cdp_sid)
+            if (
+                nav_id
+                and params.get("type") != "BackForwardCacheRestore"
+            ):
+                aborted_old_doc_reqs: List[str] = []
+                with self._lock:
+                    for r_id in list(state.sent_requests):
+                        if r_id in state.finished_requests:
+                            continue
+                        r_fid, r_is_nav = state.req_frames.get(r_id, ("", False))
+                        if r_fid != fid or r_is_nav:
+                            continue
+                        if state.req_types.get(r_id) == "Ping":
+                            continue
+                        r_loader = state.req_loaders.get(r_id)
+                        if not r_loader or r_loader == nav_id:
+                            continue
+                        state.finished_requests.add(r_id)
+                        state.sent_requests.discard(r_id)
+                        state.paused_requests.pop(r_id, None)
+                        state.paused_sessions.pop(r_id, None)
+                        state.response_extra_headers.pop(r_id, None)
+                        state.response_extra_headers_size.pop(r_id, None)
+                        state.response_headers_sizes.pop(r_id, None)
+                        state.response_base_headers.pop(r_id, None)
+                        self._note_request_completed(state, r_id)
+                        aborted_old_doc_reqs.append(r_id)
+                for r_id in aborted_old_doc_reqs:
+                    self.dispatch_event(
+                        "Network.requestFailed",
+                        {
+                            "requestId": r_id,
+                            "errorCode": "net::ERR_ABORTED",
+                            "responseEndTime": 0,
+                        },
+                        page_sid,
+                    )
             if not state.ready_emitted and fid == state.main_frame_id:
                 state.ready_emitted = True
                 self.dispatch_event("Page.ready", {}, page_sid)
+            if fid not in state.utility_contexts:
+                self._request_utility_world(state, fid, sid=raw_sid)
             if params.get("type") == "BackForwardCacheRestore":
                 self._request_utility_world(state, fid, sid=raw_sid)
                 for ev_name in ("DOMContentLoaded", "load"):
@@ -4021,12 +5205,12 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
 
         if method == "Page.windowOpen":
             state.window_opened_seq += 1
-            self._raw.resolve_pending_inputs(page_sid)
+            self._raw.resolve_pending_inputs(active_cdp_sid)
             return
 
         if method == "Page.javascriptDialogOpening":
             state.dialog_open = True
-            self._raw.resolve_pending_inputs(page_sid)
+            self._raw.resolve_pending_inputs(active_cdp_sid)
             dialog_id = f"dlg-{int(time.monotonic() * 1000000)}"
             ev_params = {
                 "dialogId": dialog_id,
@@ -4069,7 +5253,9 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                 )
             )
             if req_id:
-                auth_key = f"{net_id}:{source}"
+                auth_origin = str(challenge.get("origin") or "")
+                auth_realm = str(challenge.get("realm") or "")
+                auth_key = f"{net_id}:{source}:{auth_origin}:{auth_realm}"
                 if creds:
                     if auth_key in state.attempted_auth:
                         self._raw.post(
@@ -4107,13 +5293,26 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
 
         if method == "Fetch.requestPaused":
             fetch_id = params.get("requestId")
-            net_id = params.get("networkId") or fetch_id
+            raw_net_id = params.get("networkId") or fetch_id
+            net_id = self._juggler_req_id(state, raw_net_id)
             ctx = self._lookup_ctx(state.context_id)
             if ctx is None:
                 if fetch_id:
                     self._raw.post(
                         "Fetch.failRequest",
                         {"requestId": fetch_id, "errorReason": "Aborted"},
+                        session=raw_sid,
+                    )
+                return
+            req_obj = params.get("request") or {}
+            req_url = str(req_obj.get("url") or "")
+            if req_url.startswith("data:"):
+                if raw_net_id:
+                    state.ignored_data_requests.add(raw_net_id)
+                if fetch_id:
+                    self._raw.post(
+                        "Fetch.continueRequest",
+                        {"requestId": fetch_id},
                         session=raw_sid,
                     )
                 return
@@ -4125,11 +5324,23 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                         session=raw_sid,
                     )
                 return
+            is_redirect_hop = bool(
+                params.get("redirectedRequestId")
+                or (raw_net_id and raw_net_id in state.redirect_counts)
+                or (net_id and net_id in state.redirected_from)
+            )
+            if is_redirect_hop:
+                if fetch_id:
+                    self._raw.post(
+                        "Fetch.continueRequest",
+                        {"requestId": fetch_id},
+                        session=raw_sid,
+                    )
+                return
             state.paused_requests[net_id] = fetch_id
             state.paused_sessions[net_id] = raw_sid
             if raw_sid != page_sid or net_id not in state.req_sessions:
                 state.req_sessions[net_id] = raw_sid
-            req_obj = params.get("request") or {}
             fid = (
                 params.get("frameId")
                 or (state.req_frames.get(net_id) or ("", False))[0]
@@ -4138,6 +5349,12 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                 or state.main_frame_id
             )
             is_nav = params.get("resourceType") == "Document"
+            if (
+                is_nav
+                and fid == state.main_frame_id
+                and req_url not in ("", "about:blank", "about:blank#blocked")
+            ):
+                state.main_nav_started = True
             if net_id:
                 state.unpaused_requests.pop(net_id, None)
                 state.req_frames[net_id] = (fid, is_nav)
@@ -4146,6 +5363,8 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
             ) if is_nav else None
             if is_nav and nav_id:
                 state.nav_loaders[fid] = nav_id
+                with self._ctx_cv:
+                    self._ctx_cv.notify_all()
                 self.dispatch_event(
                     "Page.navigationStarted",
                     {"frameId": fid, "navigationId": nav_id},
@@ -4156,6 +5375,7 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                 post_b64 = base64.b64encode(
                     str(req_obj["postData"]).encode("utf-8")
                 ).decode("ascii")
+            rf_id = state.redirected_from.get(net_id) if net_id else None
             j_req = {
                 "requestId": net_id,
                 "url": req_obj.get("url") or "",
@@ -4173,6 +5393,7 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                 "isIntercepted": True,
                 **({"navigationId": nav_id} if nav_id else {}),
                 **({"postData": post_b64} if post_b64 is not None else {}),
+                **({"redirectedFrom": rf_id} if rf_id else {}),
             }
             # Browser-process Fetch.requestPaused collapses both fetch() and XHR into
             # resourceType="XHR" and can win the IPC race against an OOPIF or Worker
@@ -4205,6 +5426,62 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
             if ctx is None:
                 return
             req_id = params.get("requestId")
+            redirect_resp = params.get("redirectResponse")
+            redirected_from_id: Optional[str] = None
+            req_obj = params.get("request") or {}
+            req_url = str(req_obj.get("url") or "")
+            if req_id and isinstance(redirect_resp, dict) and redirect_resp:
+                prev_j_id = self._juggler_req_id(state, req_id)
+                assert prev_j_id is not None
+                if prev_j_id not in state.sent_requests:
+                    pending_prev = (
+                        state.deferred_paused.pop(prev_j_id, None)
+                        or state.unpaused_requests.pop(prev_j_id, None)
+                    )
+                    if pending_prev is not None:
+                        state.sent_requests.add(prev_j_id)
+                        self.dispatch_event(
+                            "Network.requestWillBeSent", pending_prev, page_sid
+                        )
+                if prev_j_id in state.sent_requests:
+                    if prev_j_id not in state.responded_requests:
+                        state.responded_requests.add(prev_j_id)
+                        j_redir_resp = self._build_juggler_response(
+                            state, prev_j_id, redirect_resp
+                        )
+                        self.dispatch_event(
+                            "Network.responseReceived", j_redir_resp, page_sid
+                        )
+                    if prev_j_id not in state.finished_requests:
+                        state.finished_requests.add(prev_j_id)
+                        self._note_request_completed(state, prev_j_id)
+                        redir_hdr_size = state.response_headers_sizes.pop(prev_j_id, 0)
+                        redir_transfer = (
+                            _non_negative_int(redirect_resp.get("encodedDataLength"))
+                            or redir_hdr_size
+                        )
+                        state.response_base_headers.pop(prev_j_id, None)
+                        self.dispatch_event(
+                            "Network.requestFinished",
+                            {
+                                "requestId": prev_j_id,
+                                "responseEndTime": params.get("timestamp") or 0,
+                                "transferSize": redir_transfer,
+                                "encodedBodySize": max(
+                                    0, redir_transfer - redir_hdr_size
+                                ),
+                            },
+                            page_sid,
+                        )
+                hop = state.redirect_counts.get(req_id, 0) + 1
+                state.redirect_counts[req_id] = hop
+                j_id: Optional[str] = f"{req_id}-redirect-{hop}"
+                state.active_req_id[req_id] = j_id
+                state.j_to_cdp_req_id[j_id] = req_id
+                state.redirected_from[j_id] = prev_j_id
+                redirected_from_id = prev_j_id
+            else:
+                j_id = self._juggler_req_id(state, req_id)
             fid = (
                 params.get("frameId")
                 or state.worker_frames.get(raw_sid)
@@ -4212,32 +5489,52 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                 or state.main_frame_id
             )
             is_nav = params.get("type") == "Document"
-            if req_id:
-                if raw_sid != page_sid or req_id not in state.req_sessions:
-                    state.req_sessions[req_id] = raw_sid
-                state.req_frames[req_id] = (fid, is_nav)
+            nav_id = params.get("loaderId") if is_nav else None
+            if req_url.startswith("data:"):
+                if req_id:
+                    state.ignored_data_requests.add(req_id)
+                if is_nav and nav_id and not redirected_from_id:
+                    state.nav_loaders[fid] = nav_id
+                    with self._ctx_cv:
+                        self._ctx_cv.notify_all()
+                    self.dispatch_event(
+                        "Page.navigationStarted",
+                        {"frameId": fid, "navigationId": nav_id},
+                        page_sid,
+                    )
+                return
+            if (
+                is_nav
+                and fid == state.main_frame_id
+                and req_url not in ("", "about:blank", "about:blank#blocked")
+            ):
+                state.main_nav_started = True
+            if j_id:
+                if raw_sid != page_sid or j_id not in state.req_sessions:
+                    state.req_sessions[j_id] = raw_sid
+                state.req_frames[j_id] = (fid, is_nav)
                 if params.get("loaderId"):
-                    state.req_loaders[req_id] = str(params["loaderId"])
+                    state.req_loaders[j_id] = str(params["loaderId"])
                 if params.get("type"):
-                    state.req_types[req_id] = str(params["type"])
-                deferred = state.deferred_paused.pop(req_id, None)
+                    state.req_types[j_id] = str(params["type"])
+                deferred = state.deferred_paused.pop(j_id, None)
                 if deferred is not None:
                     deferred["frameId"] = fid
                     if params.get("type"):
                         deferred["resourceType"] = str(params["type"])
-                    state.sent_requests.add(req_id)
+                    if redirected_from_id:
+                        deferred["redirectedFrom"] = redirected_from_id
+                    state.sent_requests.add(j_id)
                     self.dispatch_event("Network.requestWillBeSent", deferred, page_sid)
                     return
-            req_obj = params.get("request") or {}
-            nav_id = params.get("loaderId") if is_nav else None
             post_b64 = None
             if req_obj.get("postData") is not None:
                 post_b64 = base64.b64encode(
                     str(req_obj["postData"]).encode("utf-8")
                 ).decode("ascii")
             j_req = {
-                "requestId": req_id,
-                "url": req_obj.get("url") or "",
+                "requestId": j_id,
+                "url": req_url,
                 "method": req_obj.get("method") or "GET",
                 "headers": [
                     {"name": k, "value": str(v)}
@@ -4248,22 +5545,29 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                 "isIntercepted": False,
                 **({"navigationId": nav_id} if nav_id else {}),
                 **({"postData": post_b64} if post_b64 is not None else {}),
+                **({"redirectedFrom": redirected_from_id} if redirected_from_id else {}),
             }
-            if state.intercepting or ctx.intercepting:
-                if req_id and req_id not in state.sent_requests:
-                    state.unpaused_requests[req_id] = j_req
+            if (state.intercepting or ctx.intercepting) and not redirected_from_id:
+                if j_id and j_id not in state.sent_requests:
+                    state.unpaused_requests[j_id] = j_req
                 return
-            if req_id:
-                if req_id in state.sent_requests and not params.get("redirectResponse"):
+            if j_id:
+                if j_id in state.sent_requests:
                     return
-                state.sent_requests.add(req_id)
-            if is_nav and nav_id:
+                state.sent_requests.add(j_id)
+            if is_nav and nav_id and not redirected_from_id:
                 state.nav_loaders[fid] = nav_id
+                with self._ctx_cv:
+                    self._ctx_cv.notify_all()
                 self.dispatch_event(
                     "Page.navigationStarted",
                     {"frameId": fid, "navigationId": nav_id},
                     page_sid,
                 )
+            elif is_nav and nav_id:
+                state.nav_loaders[fid] = nav_id
+                with self._ctx_cv:
+                    self._ctx_cv.notify_all()
             self.dispatch_event("Network.requestWillBeSent", j_req, page_sid)
             return
 
@@ -4271,91 +5575,77 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
             if self._lookup_ctx(state.context_id) is None:
                 return
             resp = params.get("response") or {}
-            req_id = params.get("requestId")
-            if req_id:
-                if raw_sid != page_sid or req_id not in state.req_sessions:
-                    state.req_sessions[req_id] = raw_sid
+            raw_req_id = params.get("requestId")
+            if (
+                (raw_req_id and raw_req_id in state.ignored_data_requests)
+                or str(resp.get("url") or "").startswith("data:")
+            ):
+                if raw_req_id:
+                    state.ignored_data_requests.add(raw_req_id)
+                return
+            j_id = self._juggler_req_id(state, raw_req_id)
+            if j_id:
+                if raw_sid != page_sid or j_id not in state.req_sessions:
+                    state.req_sessions[j_id] = raw_sid
                 with self._ctx_cv:
                     self._ctx_cv.notify_all()
-                if req_id in state.responded_requests:
+                if j_id in state.responded_requests:
                     return
-                state.responded_requests.add(req_id)
-                unpaused = state.unpaused_requests.pop(req_id, None)
-                if unpaused is not None and req_id not in state.sent_requests:
-                    state.sent_requests.add(req_id)
+                state.responded_requests.add(j_id)
+                unpaused = state.unpaused_requests.pop(j_id, None)
+                if unpaused is not None and j_id not in state.sent_requests:
+                    state.sent_requests.add(j_id)
                     self.dispatch_event("Network.requestWillBeSent", unpaused, page_sid)
-            raw_headers = resp.get("headers") or {}
-            for hk, hv in raw_headers.items():
-                if (
-                    str(hk).lower() == "content-disposition"
-                    and str(hv).strip().lower().startswith("attachment")
-                    and req_id
-                ):
-                    state.attachment_requests.add(req_id)
-            headers = [
-                {"name": k, "value": line}
-                for k, v in raw_headers.items()
-                for line in str(v).split("\n")
-            ]
-            extra_headers = state.response_extra_headers.pop(req_id, None) if req_id else None
-            if extra_headers:
-                seen_names = {h["name"].lower() for h in headers}
-                for entry in extra_headers:
-                    if entry["name"].lower() not in seen_names:
-                        headers.append(entry)
-            j_resp = {
-                "requestId": req_id,
-                "status": int(resp.get("status") or 0),
-                "statusText": resp.get("statusText") or "",
-                "headers": headers,
-                "fromServiceWorker": bool(resp.get("fromServiceWorker")),
-                "remoteIPAddress": resp.get("remoteIPAddress") or "",
-                "remotePort": int(resp.get("remotePort") or 0),
-                "protocolVersion": resp.get("protocol") or "",
-            }
-            raw_sec = resp.get("securityDetails")
-            if isinstance(raw_sec, dict):
-                sec_details: Dict[str, Any] = {}
-                for str_key in ("issuer", "protocol", "subjectName"):
-                    val = raw_sec.get(str_key)
-                    if val is not None:
-                        sec_details[str_key] = str(val)
-                for num_key in ("validFrom", "validTo"):
-                    val = raw_sec.get(num_key)
-                    if val is not None and not isinstance(val, bool):
-                        try:
-                            sec_details[num_key] = float(val)
-                        except (TypeError, ValueError):
-                            pass
-                if sec_details:
-                    j_resp["securityDetails"] = sec_details
+            j_resp = self._build_juggler_response(state, j_id, resp)
             self.dispatch_event("Network.responseReceived", j_resp, page_sid)
             return
 
         if method == "Network.responseReceivedExtraInfo":
             if self._lookup_ctx(state.context_id) is None:
                 return
-            req_id = params.get("requestId")
+            raw_req_id = params.get("requestId")
+            if raw_req_id and raw_req_id in state.ignored_data_requests:
+                return
+            req_id = self._juggler_req_id(state, raw_req_id)
             extra_raw = params.get("headers") or {}
-            if req_id and isinstance(extra_raw, dict):
-                state.response_extra_headers[req_id] = [
-                    {"name": k, "value": line}
-                    for k, v in extra_raw.items()
-                    for line in str(v).split("\n")
-                ]
+            headers_text = params.get("headersText")
+            if req_id:
+                parsed: List[Dict[str, str]] = []
+                extra_hdr_size: Optional[int] = None
+                if isinstance(headers_text, str) and headers_text:
+                    parsed = _parse_raw_headers_text(headers_text)
+                    extra_hdr_size = len(headers_text.encode("latin-1", errors="replace"))
+                    state.response_extra_headers_size[req_id] = extra_hdr_size
+                if not parsed and isinstance(extra_raw, dict):
+                    parsed = [
+                        {"name": k, "value": line}
+                        for k, v in extra_raw.items()
+                        if not str(k).startswith(":")
+                        for line in str(v).split("\n")
+                    ]
+                if parsed:
+                    state.response_extra_headers[req_id] = parsed
+                if req_id in state.responded_requests and extra_hdr_size is not None:
+                    state.response_headers_sizes[req_id] = extra_hdr_size
             return
 
         if method == "Network.loadingFinished":
             if self._lookup_ctx(state.context_id) is None:
                 return
-            req_id = params.get("requestId")
+            raw_req_id = params.get("requestId")
+            if raw_req_id and raw_req_id in state.ignored_data_requests:
+                state.ignored_data_requests.discard(raw_req_id)
+                return
+            req_id = self._juggler_req_id(state, raw_req_id)
             state.paused_requests.pop(req_id, None)
+            if raw_req_id:
+                state.active_req_id.pop(raw_req_id, None)
+                state.redirect_counts.pop(raw_req_id, None)
             if req_id:
                 if raw_sid != page_sid:
                     state.req_sessions[req_id] = raw_sid
                 state.attachment_requests.discard(req_id)
-                state.attempted_auth.discard(f"{req_id}:Proxy")
-                state.attempted_auth.discard(f"{req_id}:Server")
+                self._evict_attempted_auth(state, raw_req_id, req_id)
                 with self._ctx_cv:
                     self._ctx_cv.notify_all()
                 if req_id in state.finished_requests:
@@ -4373,27 +5663,54 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
             extra_headers = (
                 state.response_extra_headers.pop(req_id, None) if req_id else None
             )
+            base_headers = (
+                state.response_base_headers.pop(req_id, None) if req_id else None
+            )
+            late_hdr_size = (
+                state.response_extra_headers_size.pop(req_id, None) if req_id else None
+            )
+            prev_hdr_size = (
+                state.response_headers_sizes.pop(req_id, 0) if req_id else 0
+            )
+            hdr_size = late_hdr_size if late_hdr_size is not None else prev_hdr_size
+            transfer_size = _non_negative_int(params.get("encodedDataLength")) or 0
+            encoded_body_size = max(0, transfer_size - hdr_size)
             fin_payload: Dict[str, Any] = {
                 "requestId": req_id,
                 "responseEndTime": params.get("timestamp") or 0,
+                "transferSize": transfer_size,
+                "encodedBodySize": encoded_body_size,
             }
+            if late_hdr_size is not None:
+                fin_payload["responseHeadersSize"] = late_hdr_size
             if extra_headers:
-                fin_payload["rawHeaders"] = extra_headers
+                fin_payload["rawHeaders"] = _merge_extra_headers(extra_headers, base_headers or [])
             self.dispatch_event("Network.requestFinished", fin_payload, page_sid)
             return
 
         if method == "Network.loadingFailed":
             if self._lookup_ctx(state.context_id) is None:
                 return
-            req_id = params.get("requestId")
+            raw_req_id = params.get("requestId")
+            if raw_req_id and raw_req_id in state.ignored_data_requests:
+                state.ignored_data_requests.discard(raw_req_id)
+                return
+            req_id = self._juggler_req_id(state, raw_req_id)
             state.paused_requests.pop(req_id, None)
+            if raw_req_id:
+                state.active_req_id.pop(raw_req_id, None)
+                state.redirect_counts.pop(raw_req_id, None)
+            if req_id:
+                state.response_extra_headers.pop(req_id, None)
+                state.response_extra_headers_size.pop(req_id, None)
+                state.response_headers_sizes.pop(req_id, None)
+                state.response_base_headers.pop(req_id, None)
             was_attachment = bool(req_id and req_id in state.attachment_requests)
             if req_id:
                 if raw_sid != page_sid:
                     state.req_sessions[req_id] = raw_sid
                 state.attachment_requests.discard(req_id)
-                state.attempted_auth.discard(f"{req_id}:Proxy")
-                state.attempted_auth.discard(f"{req_id}:Server")
+                self._evict_attempted_auth(state, raw_req_id, req_id)
                 with self._ctx_cv:
                     self._ctx_cv.notify_all()
                 if req_id in state.finished_requests:
@@ -4466,7 +5783,22 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
         p = params or {}
         if session is None:
             return self._send_browser_command(method, p, timeout=timeout)
-        return self._send_page_command(session, method, p, timeout=timeout)
+        try:
+            return self._send_page_command(session, method, p, timeout=timeout)
+        except _SessionSwapped:
+            self._raise_if_page_gone_or_crashed(session)
+            if method.startswith("Runtime.") or method in (
+                "Page.adoptNode",
+                "Page.getContentQuads",
+                "Page.scrollIntoViewIfNeeded",
+                "Page.getFrameOrigin",
+            ):
+                raise juggler_conn.ProtocolError("Execution context was destroyed!")
+            try:
+                return self._send_page_command(session, method, p, timeout=timeout)
+            except _SessionSwapped:
+                self._raise_if_page_gone_or_crashed(session)
+                raise juggler_conn.ProtocolError("Execution context was destroyed!")
 
     def _send_browser_command(
         self, method: str, p: Dict[str, Any], *, timeout: Optional[float]
@@ -4538,6 +5870,12 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                     self._mark_cid_disposed_locked(cid)
                 if cdp_cid:
                     self._mark_cdp_cid_disposed_locked(cdp_cid)
+                for dl_guid in [
+                    g
+                    for g, d_cid in self._download_ctx_by_guid.items()
+                    if d_cid == cid
+                ]:
+                    self._download_ctx_by_guid.pop(dl_guid, None)
                 ctx_pages = [
                     st for st in list(self._pages.values()) if st.context_id == cid
                 ]
@@ -4649,11 +5987,11 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
             if uuid:
                 with self._lock:
                     dl_cid = self._download_ctx_by_guid.get(uuid)
-                cdp_dl_cid = self._cdp_cid(dl_cid)
-                cp_dl: Dict[str, Any] = {"guid": uuid}
-                if cdp_dl_cid:
-                    cp_dl["browserContextId"] = cdp_dl_cid
                 try:
+                    cdp_dl_cid = self._cdp_cid(dl_cid)
+                    cp_dl: Dict[str, Any] = {"guid": uuid}
+                    if cdp_dl_cid:
+                        cp_dl["browserContextId"] = cdp_dl_cid
                     self._raw.send("Browser.cancelDownload", cp_dl, timeout=timeout)
                 except (juggler_conn.ProtocolError, juggler_conn.TargetClosedError):
                     pass
@@ -4690,7 +6028,7 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
             sessions: List[str] = []
             with self._lock:
                 for st in list(self._pages.values()):
-                    sessions.append(st.session_id)
+                    sessions.append(self._active_cdp_sid(st))
                     sessions.extend(list(st.child_sessions))
             self._collect_memory(sessions, timeout=5.0)
             return {}
@@ -4709,6 +6047,15 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                 and server_arg == self._launch_proxy_server
             ):
                 ctx.proxy_auth = proxy_auth
+                with self._lock:
+                    attached_pages = [
+                        st for st in self._pages.values() if st.context_id is None
+                    ]
+                for st in attached_pages:
+                    try:
+                        self._sync_fetch_domain(st, ctx)
+                    except juggler_conn.TargetClosedError:
+                        pass
                 return {}
             if cid is None or ctx.has_created_pages:
                 raise juggler_conn.ProtocolError(
@@ -4721,6 +6068,9 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
             }
             if bypass_str:
                 create_ctx_params["proxyBypassList"] = bypass_str
+            if proxy_auth:
+                create_ctx_params["proxyUsername"] = proxy_auth.get("username") or ""
+                create_ctx_params["proxyPassword"] = proxy_auth.get("password") or ""
             new_res = self._raw.send(
                 "Target.createBrowserContext", create_ctx_params, timeout=timeout
             )
@@ -4767,13 +6117,7 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
         elif method == "Browser.setUserAgentOverride":
             ctx.user_agent = p.get("userAgent")
         elif method == "Browser.setExtraHTTPHeaders":
-            hdrs = p.get("headers") or []
-            if isinstance(hdrs, list):
-                ctx.extra_headers = {
-                    h["name"]: h["value"] for h in hdrs if "name" in h
-                }
-            elif isinstance(hdrs, dict):
-                ctx.extra_headers = dict(hdrs)
+            ctx.extra_headers = _parse_extra_headers(p.get("headers"))
         elif method == "Browser.setOnlineOverride":
             ctx.offline = p.get("override") == "offline"
         elif method == "Browser.setGeolocationOverride":
@@ -4811,6 +6155,72 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
             opts = dict(p.get("downloadOptions") or {})
             ctx.download_options = opts
             self._apply_download_options(cid, opts, timeout=timeout)
+            return {}
+        elif method == "Browser.applyLivePersona":
+            with self._lock:
+                contexts = list(self._contexts.items())
+                pages_by_ctx: Dict[Optional[str], List[_PageSessionState]] = {}
+                for st in self._pages.values():
+                    pages_by_ctx.setdefault(st.context_id, []).append(st)
+            snapshots: List[tuple[Optional[str], _ContextState, tuple[Any, ...]]] = []
+            try:
+                for ctx_id, target_ctx in contexts:
+                    snap = (
+                        target_ctx.timezone_id,
+                        target_ctx.locale,
+                        target_ctx.accept_languages,
+                        target_ctx.geolocation,
+                        target_ctx.reduced_motion,
+                    )
+                    changed = False
+                    if (
+                        "timezoneId" in p
+                        and p["timezoneId"]
+                        and not target_ctx.explicit_timezone
+                    ):
+                        target_ctx.timezone_id = p["timezoneId"]
+                        changed = True
+                    if (
+                        "locale" in p
+                        and p["locale"]
+                        and not target_ctx.explicit_locale
+                    ):
+                        raw_loc = str(p["locale"])
+                        target_ctx.accept_languages = raw_loc
+                        target_ctx.locale = raw_loc.split(",")[0].strip()
+                        changed = True
+                    if "geolocation" in p and not target_ctx.explicit_geolocation:
+                        target_ctx.geolocation = p["geolocation"]
+                        changed = True
+                    if "prefersReducedMotion" in p:
+                        target_ctx.reduced_motion = (
+                            "reduce" if p["prefersReducedMotion"] else "no-preference"
+                        )
+                        changed = True
+                    if not changed:
+                        continue
+                    snapshots.append((ctx_id, target_ctx, snap))
+                    for st in pages_by_ctx.get(ctx_id, ()):
+                        try:
+                            self._apply_ctx_to_page(st, target_ctx)
+                        except juggler_conn.TargetClosedError:
+                            pass
+            except Exception:
+                # Roll back every mutated context so a per-page failure never silently commits unapplied fields.
+                for ctx_id, target_ctx, snap in reversed(snapshots):
+                    (
+                        target_ctx.timezone_id,
+                        target_ctx.locale,
+                        target_ctx.accept_languages,
+                        target_ctx.geolocation,
+                        target_ctx.reduced_motion,
+                    ) = snap
+                    for st in pages_by_ctx.get(ctx_id, ()):
+                        try:
+                            self._apply_ctx_to_page(st, target_ctx)
+                        except Exception:
+                            pass
+                raise
             return {}
         else:
             raise juggler_conn.ProtocolError(f"Unsupported browser command: {method}")
@@ -4870,7 +6280,8 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                     raise juggler_conn.ProtocolError("Execution context was destroyed!")
                 oid = None
 
-        if not oid and (fid == state.main_frame_id or frame_sid != state.session_id):
+        active_cdp_sid = self._active_cdp_sid(state)
+        if not oid and (fid == state.main_frame_id or frame_sid != active_cdp_sid):
             res = self._raw.send(
                 "Runtime.evaluate",
                 {"expression": "window", "returnByValue": False},
@@ -4884,13 +6295,13 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
             owner = self._raw.send(
                 "DOM.getFrameOwner",
                 {"frameId": fid},
-                session=state.session_id,
+                session=active_cdp_sid,
                 timeout=timeout,
             )
             desc = self._raw.send(
                 "DOM.describeNode",
                 {"backendNodeId": owner["backendNodeId"], "pierce": True},
-                session=state.session_id,
+                session=active_cdp_sid,
                 timeout=timeout,
             )
             content_doc = (desc.get("node") or {}).get("contentDocument") or {}
@@ -4898,7 +6309,7 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                 doc_resolved = self._raw.send(
                     "DOM.resolveNode",
                     {"backendNodeId": content_doc["backendNodeId"]},
-                    session=state.session_id,
+                    session=active_cdp_sid,
                     timeout=timeout,
                 )
                 doc_oid = (doc_resolved.get("object") or {}).get("objectId")
@@ -4909,12 +6320,12 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                         "functionDeclaration": "function() { return this.defaultView; }",
                         "returnByValue": False,
                     },
-                    session=state.session_id,
+                    session=active_cdp_sid,
                     timeout=timeout,
                 )
                 res_obj = win_res.get("result") or {}
                 oid = res_obj.get("objectId")
-                self._record_result_object(state, state.session_id, res_obj)
+                self._record_result_object(state, active_cdp_sid, res_obj)
         if not oid:
             raise juggler_conn.ProtocolError(
                 "Execution context was destroyed while resolving frame window"
@@ -4950,10 +6361,11 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
             raise juggler_conn.TargetClosedError(
                 f"Target page has been closed ({method})"
             )
+        cdp_sid = self._active_cdp_sid(state)
 
         if method == "Heap.collectGarbage":
             with self._lock:
-                sessions = [session_id, *list(state.child_sessions)]
+                sessions = [cdp_sid, *list(state.child_sessions)]
             self._collect_memory(sessions, timeout=timeout)
             return {}
 
@@ -4976,63 +6388,181 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
             return {}
 
         if method == "Page.navigate":
+            t0 = time.monotonic()
             fid = p.get("frameId") or state.main_frame_id
+            is_main = fid == state.main_frame_id
             frame_sid = self._session_for_frame(state, fid)
+            prev_loader = state.nav_loaders.get(fid)
+            prev_main_loader = (
+                state.nav_loaders.get(state.main_frame_id) if is_main else prev_loader
+            )
             with self._lock:
                 state.crashed_sessions.discard(frame_sid)
                 if fid == state.main_frame_id:
-                    state.crashed_sessions.discard(session_id)
+                    state.crashed_sessions.discard(cdp_sid)
             nav_params: Dict[str, Any] = {"url": p["url"], "frameId": fid}
             if p.get("referer"):
+                nav_ctx = self._lookup_ctx(state.context_id)
+                eff_headers = _merge_extra_http_headers(
+                    nav_ctx.extra_headers if nav_ctx is not None else {},
+                    state.page_extra_headers,
+                )
+                if any(k.lower() == "referer" for k in eff_headers):
+                    raise juggler_conn.ProtocolError(
+                        f'"referer" is already specified as extra HTTP header ({p["url"]})'
+                    )
                 nav_params["referrer"] = p["referer"]
+                nav_params["referrerPolicy"] = "unsafeUrl"
             try:
                 res = self._raw.send(
                     "Page.navigate", nav_params, session=frame_sid, timeout=timeout
                 )
+            except juggler_conn.ReplyTimeout as exc:
+                raise juggler_conn.ReplyTimeout(
+                    f"Timeout {round(float(timeout or 0.0) * 1000)}ms exceeded. "
+                    f'Page.navigate timed out navigating to "{p["url"]}"'
+                ) from exc
             except juggler_conn.ProtocolError:
-                if frame_sid != session_id:
-                    res = self._raw.send(
-                        "Page.navigate", nav_params, session=session_id, timeout=timeout
-                    )
+                if frame_sid != cdp_sid:
+                    try:
+                        res = self._raw.send(
+                            "Page.navigate", nav_params, session=cdp_sid, timeout=timeout
+                        )
+                    except juggler_conn.ReplyTimeout as exc:
+                        raise juggler_conn.ReplyTimeout(
+                            f"Timeout {round(float(timeout or 0.0) * 1000)}ms exceeded. "
+                            f'Page.navigate timed out navigating to "{p["url"]}"'
+                        ) from exc
                 else:
                     raise
+            except (_SessionSwapped, juggler_conn.TargetClosedError) as nav_exc:
+                # An OOPIF or swapped-out top-level session may detach while its own
+                # cross-process Page.navigate commits in the replacement session.
+                with self._lock:
+                    active_sid = self._active_cdp_sid(state)
+                    page_alive = (
+                        not self._closed
+                        and session_id in self._pages
+                        and active_sid not in state.crashed_sessions
+                    )
+                    is_crashed = bool(
+                        session_id in self._pages
+                        and active_sid in state.crashed_sessions
+                    )
+                    cur_sid = (
+                        active_sid
+                        if is_main
+                        else self._session_for_frame(state, fid)
+                    )
+                if not page_alive or cur_sid == frame_sid:
+                    if isinstance(nav_exc, _SessionSwapped):
+                        raise juggler_conn.TargetClosedError(
+                            "Page crashed"
+                            if is_crashed
+                            else "Target page, context or browser has been closed"
+                        ) from nav_exc
+                    raise
+                wait_deadline = (
+                    t0 + float(timeout) if timeout is not None else None
+                )
+
+                def _swapped_loader() -> Optional[str]:
+                    if is_main:
+                        for cand_fid in (
+                            state.main_frame_id,
+                            state.active_target_id,
+                            fid,
+                        ):
+                            if not cand_fid:
+                                continue
+                            ldr = state.nav_loaders.get(cand_fid)
+                            if (
+                                ldr
+                                and ldr != prev_loader
+                                and ldr != prev_main_loader
+                            ):
+                                return ldr
+                        return None
+                    ldr = state.nav_loaders.get(fid)
+                    return ldr if (ldr and ldr != prev_loader) else None
+
+                new_loader: Optional[str] = None
+                with self._ctx_cv:
+                    while True:
+                        new_loader = _swapped_loader()
+                        if new_loader is not None:
+                            break
+                        if self._closed or session_id not in self._pages:
+                            raise juggler_conn.TargetClosedError(
+                                "Target page, context or browser has been closed"
+                            ) from nav_exc
+                        if self._active_cdp_sid(state) in state.crashed_sessions:
+                            raise juggler_conn.TargetClosedError(
+                                "Page crashed"
+                            ) from nav_exc
+                        if wait_deadline is not None:
+                            rem = wait_deadline - time.monotonic()
+                            if rem <= 0.0:
+                                break
+                            self._ctx_cv.wait(timeout=min(0.05, rem))
+                        else:
+                            self._ctx_cv.wait(timeout=0.05)
+                if new_loader is not None:
+                    return {"navigationId": new_loader}
+                raise juggler_conn.ReplyTimeout(
+                    f"Timeout {round(float(timeout or 0.0) * 1000)}ms exceeded. "
+                    f'Page.navigate timed out navigating to "{p["url"]}"'
+                )
             if res.get("errorText"):
-                raise juggler_conn.ProtocolError(res["errorText"])
+                raise juggler_conn.ProtocolError(f"{res['errorText']} at {p['url']}")
             return {"navigationId": res.get("loaderId")}
 
         if method == "Page.reload":
             with self._lock:
-                state.crashed_sessions.discard(session_id)
-            self._raw.send("Page.reload", {}, session=session_id, timeout=timeout)
+                state.crashed_sessions.discard(cdp_sid)
+            try:
+                self._raw.send("Page.reload", {}, session=cdp_sid, timeout=timeout)
+            except _SessionSwapped:
+                self._raise_if_page_gone_or_crashed(session_id)
             return {}
 
         if method in ("Page.goBack", "Page.goForward"):
             with self._lock:
-                state.crashed_sessions.discard(session_id)
-            hist = self._raw.send(
-                "Page.getNavigationHistory", {}, session=session_id, timeout=timeout
-            )
+                state.crashed_sessions.discard(cdp_sid)
+            try:
+                hist = self._raw.send(
+                    "Page.getNavigationHistory", {}, session=cdp_sid, timeout=timeout
+                )
+            except _SessionSwapped:
+                self._raise_if_page_gone_or_crashed(session_id)
+                cdp_sid = self._active_cdp_sid(state)
+                hist = self._raw.send(
+                    "Page.getNavigationHistory", {}, session=cdp_sid, timeout=timeout
+                )
             idx = int(hist.get("currentIndex", 0))
             entries = hist.get("entries") or []
             target_idx = idx - 1 if method == "Page.goBack" else idx + 1
             if target_idx < 0 or target_idx >= len(entries):
                 return {"success": False}
-            self._raw.send(
-                "Page.navigateToHistoryEntry",
-                {"entryId": entries[target_idx]["id"]},
-                session=session_id,
-                timeout=timeout,
-            )
+            try:
+                self._raw.send(
+                    "Page.navigateToHistoryEntry",
+                    {"entryId": entries[target_idx]["id"]},
+                    session=cdp_sid,
+                    timeout=timeout,
+                )
+            except _SessionSwapped:
+                self._raise_if_page_gone_or_crashed(session_id)
             return {"success": True}
 
         if method == "Page.close":
             self._abort_page_paused_requests(state)
             if p.get("runBeforeUnload"):
-                self._raw.send("Page.close", {}, session=session_id, timeout=timeout)
+                self._raw.send("Page.close", {}, session=cdp_sid, timeout=timeout)
             else:
                 self._raw.send(
                     "Target.closeTarget",
-                    {"targetId": state.target_id},
+                    {"targetId": state.active_target_id or state.target_id},
                     timeout=timeout,
                 )
             return {}
@@ -5046,12 +6576,12 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
             "Network.abortInterceptedRequest",
         ):
             with self._lock:
-                page_crashed = session_id in state.crashed_sessions
+                page_crashed = cdp_sid in state.crashed_sessions
             if page_crashed:
-                raise juggler_conn.ProtocolError(f"{method}: Target crashed")
+                raise juggler_conn.TargetClosedError("Page crashed")
 
         if method == "Page.bringToFront":
-            self._raw.send("Page.bringToFront", {}, session=session_id, timeout=timeout)
+            self._raw.send("Page.bringToFront", {}, session=cdp_sid, timeout=timeout)
             return {}
 
         if method == "Page.setViewportSize":
@@ -5068,7 +6598,7 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                             "deviceScaleFactor": state.dpr,
                             "mobile": is_mobile,
                         },
-                        session=session_id,
+                        session=cdp_sid,
                         timeout=timeout,
                     )
             return {}
@@ -5090,7 +6620,7 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                     val = "" if p[key] in ("null", "no-override") else str(p[key])
                     features.append({"name": css_name, "value": val})
             media_params["features"] = features
-            for s in [session_id, *list(state.child_sessions)]:
+            for s in [cdp_sid, *list(state.child_sessions)]:
                 try:
                     self._raw.send(
                         "Emulation.setEmulatedMedia",
@@ -5110,20 +6640,21 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
             budget = float(timeout if timeout is not None else 30.0)
             deadline = time.monotonic() + budget
             while True:
+                cdp_sid = self._active_cdp_sid(state)
                 rem = deadline - time.monotonic()
                 if rem <= 0.0:
                     raise juggler_conn.ReplyTimeout(
-                        f"Page.captureScreenshot timed out after {budget:.1f}s"
+                        f"Timeout {round(budget * 1000)}ms exceeded. Page.captureScreenshot timed out"
                     )
                 try:
                     with self._vp_reader(state, timeout=rem):
                         rem = deadline - time.monotonic()
                         if rem <= 0.0:
                             raise juggler_conn.ReplyTimeout(
-                                f"Page.captureScreenshot timed out after {budget:.1f}s"
+                                f"Timeout {round(budget * 1000)}ms exceeded. Page.captureScreenshot timed out"
                             )
                         beyond = self._clip_needs_beyond_viewport(
-                            state, session_id, clip, timeout=rem
+                            state, cdp_sid, clip, timeout=rem
                         )
                         cap_params: Dict[str, Any] = {
                             "format": fmt,
@@ -5136,34 +6667,57 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                             rem = deadline - time.monotonic()
                             if rem <= 0.0:
                                 raise juggler_conn.ReplyTimeout(
-                                    f"Page.captureScreenshot timed out after {budget:.1f}s"
+                                    f"Timeout {round(budget * 1000)}ms exceeded. Page.captureScreenshot timed out"
                                 )
                             res = self._raw.send(
                                 "Page.captureScreenshot",
                                 cap_params,
-                                session=session_id,
+                                session=cdp_sid,
                                 timeout=rem,
                             )
                             return {"data": res.get("data") or ""}
                     rem = deadline - time.monotonic()
                     if rem <= 0.0:
                         raise juggler_conn.ReplyTimeout(
-                            f"Page.captureScreenshot timed out after {budget:.1f}s"
+                            f"Timeout {round(budget * 1000)}ms exceeded. Page.captureScreenshot timed out"
                         )
                     with self._vp_mutator(state, timeout=rem):
                         rem = deadline - time.monotonic()
                         if rem <= 0.0:
                             raise juggler_conn.ReplyTimeout(
-                                f"Page.captureScreenshot timed out after {budget:.1f}s"
+                                f"Timeout {round(budget * 1000)}ms exceeded. Page.captureScreenshot timed out"
                             )
                         res = self._raw.send(
                             "Page.captureScreenshot",
                             cap_params,
-                            session=session_id,
+                            session=cdp_sid,
                             timeout=rem,
                         )
                     return {"data": res.get("data") or ""}
-                except _ScreenshotNavInterrupted:
+                except (_ScreenshotNavInterrupted, _SessionSwapped):
+                    self._raise_if_page_gone_or_crashed(session_id)
+                    cdp_sid = self._active_cdp_sid(state)
+                    continue
+                except juggler_conn.ProtocolError as exc:
+                    if "Not attached to an active page" not in str(exc):
+                        raise
+                    with self._lock:
+                        if self._closed or session_id not in self._pages:
+                            raise juggler_conn.TargetClosedError(
+                                "Target page, context or browser has been closed"
+                            ) from exc
+                        if self._active_cdp_sid(state) in state.crashed_sessions:
+                            raise juggler_conn.TargetClosedError(
+                                "Page crashed"
+                            ) from exc
+                        cdp_sid = self._active_cdp_sid(state)
+                    rem = deadline - time.monotonic()
+                    if rem <= 0.0:
+                        raise juggler_conn.ReplyTimeout(
+                            f"Timeout {round(budget * 1000)}ms exceeded. Page.captureScreenshot timed out"
+                        ) from exc
+                    with self._ctx_cv:
+                        self._ctx_cv.wait(timeout=min(0.05, rem))
                     continue
 
         if method == "Page.startScreencast":
@@ -5175,13 +6729,13 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                 "everyNthFrame": 1,
             }
             self._raw.send(
-                "Page.startScreencast", sc_params, session=session_id, timeout=timeout
+                "Page.startScreencast", sc_params, session=cdp_sid, timeout=timeout
             )
             return {"screencastId": f"sc-{session_id}-{int(time.monotonic() * 1000)}"}
 
         if method == "Page.stopScreencast":
             self._raw.send(
-                "Page.stopScreencast", {}, session=session_id, timeout=timeout
+                "Page.stopScreencast", {}, session=cdp_sid, timeout=timeout
             )
             return {}
 
@@ -5193,13 +6747,13 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
             self._raw.send(
                 "Page.handleJavaScriptDialog",
                 dlg_params,
-                session=session_id,
+                session=cdp_sid,
                 timeout=timeout,
             )
             return {}
 
         if method == "Page.setInterceptFileChooserDialog":
-            for s in [session_id, *list(state.child_sessions)]:
+            for s in [cdp_sid, *list(state.child_sessions)]:
                 try:
                     self._raw.send(
                         "Page.setInterceptFileChooserDialog",
@@ -5238,8 +6792,8 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
             with self._vp_reader(state):
                 try:
                     owner = None
-                    owner_sid = session_id
-                    for cand_sid in [session_id, *list(state.child_sessions)]:
+                    owner_sid = cdp_sid
+                    for cand_sid in [cdp_sid, *list(state.child_sessions)]:
                         try:
                             owner = self._raw.send(
                                 "DOM.getFrameOwner",
@@ -5271,7 +6825,7 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                             p_ox, p_oy = 0.0, 0.0
                             p_ex_x, p_ex_y = 1.0, 0.0
                             p_ey_x, p_ey_y = 0.0, 1.0
-                            if owner_sid != session_id:
+                            if owner_sid != cdp_sid:
                                 parent_fid = state.session_root_frame.get(owner_sid) or next(
                                     (
                                         pfid
@@ -5397,7 +6951,7 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                     "  return {x, y};"
                     "})()"
                 )
-            eval_sid = session_id
+            eval_sid = cdp_sid
             try:
                 if ctx_id.startswith("caller:"):
                     parts = ctx_id.split(":")
@@ -5492,7 +7046,7 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                             )
                         elif (
                             cur_caller is None
-                            and (fid == state.main_frame_id or frame_sid != session_id)
+                            and (fid == state.main_frame_id or frame_sid != cdp_sid)
                         ):
                             res = self._raw.send(
                                 "Runtime.evaluate",
@@ -5549,6 +7103,7 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                         "Execution context was destroyed!"
                     ) from exc
                 raise
+            self._drain_event_barrier(timeout=timeout)
             return self._normalize_eval_response(state, eval_sid, res)
 
         if method == "Runtime.callFunction":
@@ -5556,7 +7111,7 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
             decl = p["functionDeclaration"]
             args = list(p.get("args") or ())
             by_value = bool(p.get("returnByValue", True))
-            call_sid = session_id
+            call_sid = cdp_sid
             try:
                 if ctx_id.startswith("caller:"):
                     parts = ctx_id.split(":")
@@ -5574,13 +7129,16 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                     v8_pair = state.caller_v8_contexts.get(ctx_id)
                     if first_oid:
                         call_sid = self._session_for_object(state, first_oid)
+                        fn_decl = (
+                            f"function(...__a) {{ return {_STORAGE_UNWRAP_EXPR}(({decl}).call(globalThis, this, ...__a)); }}"
+                            if by_value
+                            else f"function(...__a) {{ return ({decl}).call(globalThis, this, ...__a); }}"
+                        )
                         res = self._raw.send(
                             "Runtime.callFunctionOn",
                             {
                                 "objectId": first_oid,
-                                "functionDeclaration": (
-                                    f"function(...__a) {{ return ({decl}).call(globalThis, this, ...__a); }}"
-                                ),
+                                "functionDeclaration": fn_decl,
                                 "arguments": args[1:],
                                 "returnByValue": by_value,
                                 "awaitPromise": True,
@@ -5590,11 +7148,16 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                         )
                     elif v8_pair is not None:
                         call_sid, call_int = v8_pair
+                        fn_decl = (
+                            f"function(...__a) {{ return {_STORAGE_UNWRAP_EXPR}(({decl}).apply(this, __a)); }}"
+                            if by_value
+                            else decl
+                        )
                         res = self._raw.send(
                             "Runtime.callFunctionOn",
                             {
                                 "executionContextId": call_int,
-                                "functionDeclaration": decl,
+                                "functionDeclaration": fn_decl,
                                 "arguments": args,
                                 "returnByValue": by_value,
                                 "awaitPromise": True,
@@ -5607,11 +7170,16 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                             state, ctx_id, timeout=timeout
                         )
                         call_sid = self._session_for_object(state, win_oid)
+                        fn_decl = (
+                            f"function(...__a) {{ return {_STORAGE_UNWRAP_EXPR}(({decl}).apply(this, __a)); }}"
+                            if by_value
+                            else decl
+                        )
                         res = self._raw.send(
                             "Runtime.callFunctionOn",
                             {
                                 "objectId": win_oid,
-                                "functionDeclaration": decl,
+                                "functionDeclaration": fn_decl,
                                 "arguments": args,
                                 "returnByValue": by_value,
                                 "awaitPromise": True,
@@ -5664,17 +7232,40 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                             f"Cannot find object with id = {oids[-1]}"
                         ) from exc
                 raise
+            self._drain_event_barrier(timeout=timeout)
             return self._normalize_eval_response(state, call_sid, res)
 
         if method == "Runtime.getObjectProperties":
             oid = p["objectId"]
             obj_sid = self._session_for_object(state, oid)
-            res = self._raw.send(
-                "Runtime.getProperties",
-                {"objectId": oid, "ownProperties": True},
-                session=obj_sid,
-                timeout=timeout,
-            )
+            try:
+                res = self._raw.send(
+                    "Runtime.getProperties",
+                    {"objectId": oid, "ownProperties": True},
+                    session=obj_sid,
+                    timeout=timeout,
+                )
+            except juggler_conn.ProtocolError as exc:
+                msg_str = str(exc)
+                if any(
+                    tok in msg_str
+                    for tok in (
+                        "Cannot find context",
+                        "Cannot find object with id",
+                        "Could not find object with given id",
+                    )
+                ):
+                    req_ctx = p.get("executionContextId")
+                    if req_ctx and not self._is_execution_context_alive(
+                        state, str(req_ctx), timeout=timeout
+                    ):
+                        raise juggler_conn.ProtocolError(
+                            "Execution context was destroyed!"
+                        ) from exc
+                    raise juggler_conn.ProtocolError(
+                        f"Cannot find object with id = {oid}"
+                    ) from exc
+                raise
             props = []
             for item in res.get("result") or ():
                 if not item.get("enumerable", True):
@@ -5687,7 +7278,7 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
         if method == "Runtime.disposeObject":
             oid = p.get("objectId")
             if oid:
-                obj_sid = state.obj_sessions.pop(oid, session_id)
+                obj_sid = state.obj_sessions.pop(oid, cdp_sid)
                 try:
                     self._raw.send(
                         "Runtime.releaseObject",
@@ -5701,8 +7292,12 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
 
         if method == "Page.getContentQuads":
             oid = p["objectId"]
+            box_kind = str(p.get("box") or "border")
+            if box_kind not in ("border", "padding", "content", "margin"):
+                box_kind = "border"
             obj_sid = self._session_for_object(state, oid)
             with self._vp_reader(state):
+                content_quads: List[List[float]] = []
                 try:
                     res = self._raw.send(
                         "DOM.getContentQuads",
@@ -5710,12 +7305,157 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                         session=obj_sid,
                         timeout=timeout,
                     )
+                    content_quads = [
+                        [float(v) for v in q[:8]]
+                        for q in (res.get("quads") or ())
+                        if len(q) >= 8
+                    ]
                 except juggler_conn.ProtocolError:
+                    content_quads = []
+
+                raw_quads: List[List[float]] = []
+                if len(content_quads) <= 1:
+                    # Single-box (or empty content box with border/padding):
+                    # DOM.getBoxModel provides exact border/padding/content quads
+                    # in obj_sid's root-frame viewport space (including CSS
+                    # transforms).
+                    bm_quad: Optional[List[float]] = None
+                    try:
+                        bm = self._raw.send(
+                            "DOM.getBoxModel",
+                            {"objectId": oid},
+                            session=obj_sid,
+                            timeout=timeout,
+                        )
+                        model = bm.get("model") or {}
+                        cand = model.get(box_kind) or model.get("border")
+                        if cand and len(cand) >= 8:
+                            bm_quad = [float(v) for v in cand[:8]]
+                    except juggler_conn.ProtocolError:
+                        bm_quad = None
+                    if bm_quad is not None:
+                        raw_quads = [bm_quad]
+                    elif content_quads:
+                        raw_quads = list(content_quads)
+                else:
+                    # Multi-quad inline element: preserve per-line quads from
+                    # DOM.getContentQuads and adjust from content box to the
+                    # requested box model along each quad's local edge unit
+                    # vectors (orientation-safe under CSS rotations/transforms).
+                    if box_kind == "content":
+                        raw_quads = list(content_quads)
+                    else:
+                        dl = dt = dr = db = 0.0
+                        ref_u: Optional[tuple[float, float]] = None
+                        ref_v: Optional[tuple[float, float]] = None
+
+                        def _unit_edge(
+                            ax: float, ay: float, bx: float, by: float
+                        ) -> Optional[tuple[float, float]]:
+                            dx, dy = bx - ax, by - ay
+                            mag = math.hypot(dx, dy)
+                            if mag < 1e-9:
+                                return None
+                            return (dx / mag, dy / mag)
+
+                        try:
+                            bm = self._raw.send(
+                                "DOM.getBoxModel",
+                                {"objectId": oid},
+                                session=obj_sid,
+                                timeout=timeout,
+                            )
+                            model = bm.get("model") or {}
+                            cq = model.get("content")
+                            tq = model.get(box_kind)
+                            if cq and tq and len(cq) >= 8 and len(tq) >= 8:
+                                ref_u = (
+                                    _unit_edge(
+                                        float(tq[0]), float(tq[1]), float(tq[2]), float(tq[3])
+                                    )
+                                    or _unit_edge(
+                                        float(cq[0]), float(cq[1]), float(cq[2]), float(cq[3])
+                                    )
+                                    or _unit_edge(
+                                        float(tq[6]), float(tq[7]), float(tq[4]), float(tq[5])
+                                    )
+                                )
+                                ref_v = (
+                                    _unit_edge(
+                                        float(tq[0]), float(tq[1]), float(tq[6]), float(tq[7])
+                                    )
+                                    or _unit_edge(
+                                        float(cq[0]), float(cq[1]), float(cq[6]), float(cq[7])
+                                    )
+                                    or _unit_edge(
+                                        float(tq[2]), float(tq[3]), float(tq[4]), float(tq[5])
+                                    )
+                                )
+                                if ref_u is not None and ref_v is not None:
+                                    ux, uy = ref_u
+                                    vx, vy = ref_v
+                                    det = ux * vy - uy * vx
+                                    if abs(det) > 1e-9:
+                                        d1x = float(cq[0]) - float(tq[0])
+                                        d1y = float(cq[1]) - float(tq[1])
+                                        dl = (d1x * vy - d1y * vx) / det
+                                        dt = (ux * d1y - uy * d1x) / det
+                                        d3x = float(tq[4]) - float(cq[4])
+                                        d3y = float(tq[5]) - float(cq[5])
+                                        dr = (d3x * vy - d3y * vx) / det
+                                        db = (ux * d3y - uy * d3x) / det
+                                    else:
+                                        dl = float(cq[0]) - float(tq[0])
+                                        dt = float(cq[1]) - float(tq[1])
+                                        dr = float(tq[2]) - float(cq[2])
+                                        db = float(tq[5]) - float(cq[5])
+                                else:
+                                    dl = float(cq[0]) - float(tq[0])
+                                    dt = float(cq[1]) - float(tq[1])
+                                    dr = float(tq[2]) - float(cq[2])
+                                    db = float(tq[5]) - float(cq[5])
+                        except juggler_conn.ProtocolError:
+                            pass
+                        if dl == 0.0 and dt == 0.0 and dr == 0.0 and db == 0.0:
+                            raw_quads = list(content_quads)
+                        else:
+                            last_i = len(content_quads) - 1
+                            fallback_u = ref_u or (1.0, 0.0)
+                            fallback_v = ref_v or (0.0, 1.0)
+                            for i, q in enumerate(content_quads):
+                                qu = (
+                                    _unit_edge(q[0], q[1], q[2], q[3])
+                                    or _unit_edge(q[6], q[7], q[4], q[5])
+                                    or fallback_u
+                                )
+                                qv = (
+                                    _unit_edge(q[0], q[1], q[6], q[7])
+                                    or _unit_edge(q[2], q[3], q[4], q[5])
+                                    or fallback_v
+                                )
+                                qux, quy = qu
+                                qvx, qvy = qv
+                                q_dl = dl if i == 0 else 0.0
+                                q_dr = dr if i == last_i else 0.0
+                                raw_quads.append(
+                                    [
+                                        q[0] - q_dl * qux - dt * qvx,
+                                        q[1] - q_dl * quy - dt * qvy,
+                                        q[2] + q_dr * qux - dt * qvx,
+                                        q[3] + q_dr * quy - dt * qvy,
+                                        q[4] + q_dr * qux + db * qvx,
+                                        q[5] + q_dr * quy + db * qvy,
+                                        q[6] - q_dl * qux + db * qvx,
+                                        q[7] - q_dl * quy + db * qvy,
+                                    ]
+                                )
+
+                if not raw_quads:
                     return {"quads": []}
                 ox, oy = 0.0, 0.0
                 ex_x, ex_y = 1.0, 0.0
                 ey_x, ey_y = 0.0, 1.0
-                if obj_sid != session_id:
+                if obj_sid != cdp_sid:
                     root_fid = state.session_root_frame.get(obj_sid) or next(
                         (
                             pfid
@@ -5747,7 +7487,7 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                 }
 
             out_quads = []
-            for q in res.get("quads") or ():
+            for q in raw_quads:
                 if len(q) >= 8:
                     out_quads.append(
                         {
@@ -5762,12 +7502,27 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
         if method == "Page.describeNode":
             oid = p["objectId"]
             obj_sid = self._session_for_object(state, oid)
-            desc = self._raw.send(
-                "DOM.describeNode",
-                {"objectId": oid, "pierce": True},
-                session=obj_sid,
-                timeout=timeout,
-            )
+            try:
+                desc = self._raw.send(
+                    "DOM.describeNode",
+                    {"objectId": oid, "pierce": True},
+                    session=obj_sid,
+                    timeout=timeout,
+                )
+            except juggler_conn.ProtocolError as exc:
+                msg_str = str(exc)
+                if any(
+                    tok in msg_str
+                    for tok in (
+                        "Cannot find context",
+                        "Cannot find object with id",
+                        "Could not find object with given id",
+                    )
+                ):
+                    raise juggler_conn.ProtocolError(
+                        f"Cannot find object with id = {oid}"
+                    ) from exc
+                raise
             node = desc.get("node") or {}
             cdoc = node.get("contentDocument") or {}
             cfid = cdoc.get("frameId") or (
@@ -5776,23 +7531,51 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
             return {"contentFrameId": cfid} if cfid else {}
 
         if method == "Page.adoptNode":
-            target_sid, target_ctx = self._parse_util_ctx(
-                state, str(p["executionContextId"])
-            )
+            raw_target_ctx_id = str(p["executionContextId"])
+            target_sid, target_ctx = self._parse_util_ctx(state, raw_target_ctx_id)
             backend_id = None
             if p.get("objectId"):
                 oid = p["objectId"]
                 obj_sid = self._session_for_object(state, oid)
-                desc = self._raw.send(
-                    "DOM.describeNode",
-                    {"objectId": oid},
-                    session=obj_sid,
-                    timeout=timeout,
-                )
+                if obj_sid != target_sid:
+                    raise juggler_conn.ProtocolError(
+                        "Unable to adopt element handle from a different document"
+                    )
+                try:
+                    desc = self._raw.send(
+                        "DOM.describeNode",
+                        {"objectId": oid},
+                        session=obj_sid,
+                        timeout=timeout,
+                    )
+                except juggler_conn.ProtocolError as exc:
+                    msg_str = str(exc)
+                    if any(
+                        tok in msg_str
+                        for tok in (
+                            "Cannot find context",
+                            "Cannot find object with id",
+                            "Could not find object with given id",
+                        )
+                    ):
+                        if not self._is_execution_context_alive(
+                            state, raw_target_ctx_id, timeout=timeout
+                        ):
+                            raise juggler_conn.ProtocolError(
+                                "Execution context was destroyed!"
+                            ) from exc
+                        raise juggler_conn.ProtocolError(
+                            f"Cannot find object with id = {oid}"
+                        ) from exc
+                    raise
                 backend_id = (desc.get("node") or {}).get("backendNodeId")
             else:
                 fid = p["frameId"]
-                for cand_sid in [session_id, *list(state.child_sessions)]:
+                cand_sids = [target_sid]
+                for s in [cdp_sid, *list(state.child_sessions)]:
+                    if s not in cand_sids:
+                        cand_sids.append(s)
+                for cand_sid in cand_sids:
                     try:
                         owner = self._raw.send(
                             "DOM.getFrameOwner",
@@ -5802,6 +7585,8 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                         )
                         backend_id = owner.get("backendNodeId")
                         if backend_id:
+                            if cand_sid != target_sid:
+                                backend_id = None
                             break
                     except juggler_conn.ProtocolError:
                         continue
@@ -5814,6 +7599,50 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                 timeout=timeout,
             )
             robj = resolved.get("object") or {}
+            if (
+                p.get("objectId")
+                and raw_target_ctx_id.startswith("caller:")
+                and robj.get("objectId")
+            ):
+                target_fid = (
+                    raw_target_ctx_id.split(":")[1]
+                    if len(raw_target_ctx_id.split(":")) >= 2
+                    else ""
+                )
+                src_fid = str(p.get("frameId") or "")
+                if src_fid and target_fid and src_fid != target_fid:
+                    try:
+                        chk = self._raw.send(
+                            "Runtime.callFunctionOn",
+                            {
+                                "objectId": robj["objectId"],
+                                "functionDeclaration": (
+                                    "function() {"
+                                    " try {"
+                                    "   const d = this.ownerDocument || this;"
+                                    "   if (d === document) return true;"
+                                    "   if (d && d.defaultView) { void d.defaultView.document; }"
+                                    "   return true;"
+                                    " } catch { return false; }"
+                                    "}"
+                                ),
+                                "returnByValue": True,
+                            },
+                            session=target_sid,
+                            timeout=timeout,
+                        )
+                        can_script = bool((chk.get("result") or {}).get("value", True))
+                    except juggler_conn.ProtocolError:
+                        can_script = False
+                    if not can_script:
+                        self._raw.post(
+                            "Runtime.releaseObject",
+                            {"objectId": robj["objectId"]},
+                            session=target_sid,
+                        )
+                        raise juggler_conn.ProtocolError(
+                            "Unable to adopt element handle from a different document"
+                        )
             self._record_result_object(state, target_sid, robj)
             return {"remoteObject": robj}
 
@@ -5822,17 +7651,46 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                 direct = self._build_cdp_input_command(session_id, method, p)
                 assert direct is not None
                 cdp_method, cdp_params, transform = direct
-                raw_res = self._raw.send(
-                    cdp_method, cdp_params, session=session_id, timeout=timeout
-                )
+                try:
+                    raw_res = self._raw.send(
+                        cdp_method, cdp_params, session=cdp_sid, timeout=timeout
+                    )
+                except _SessionSwapped:
+                    self._raise_if_page_gone_or_crashed(session_id)
+                    # Never re-dispatch mousedown/mouseup: the event already went out
+                    # and likely triggered the cross-process swap itself.
+                    if method == "Page.dispatchMouseEvent" and p.get("type") in (
+                        "mousedown",
+                        "mouseup",
+                    ):
+                        return transform({}) if transform is not None else {}
+                    cdp_sid = self._active_cdp_sid(state)
+                    try:
+                        raw_res = self._raw.send(
+                            cdp_method, cdp_params, session=cdp_sid, timeout=timeout
+                        )
+                    except _SessionSwapped:
+                        self._raise_if_page_gone_or_crashed(session_id)
+                        return transform({}) if transform is not None else {}
                 return transform(raw_res) if transform is not None else {}
 
         direct = self._build_cdp_input_command(session_id, method, p)
         if direct is not None:
             cdp_method, cdp_params, transform = direct
-            raw_res = self._raw.send(
-                cdp_method, cdp_params, session=session_id, timeout=timeout
-            )
+            try:
+                raw_res = self._raw.send(
+                    cdp_method, cdp_params, session=cdp_sid, timeout=timeout
+                )
+            except _SessionSwapped:
+                self._raise_if_page_gone_or_crashed(session_id)
+                cdp_sid = self._active_cdp_sid(state)
+                try:
+                    raw_res = self._raw.send(
+                        cdp_method, cdp_params, session=cdp_sid, timeout=timeout
+                    )
+                except _SessionSwapped:
+                    self._raise_if_page_gone_or_crashed(session_id)
+                    return transform({}) if transform is not None else {}
             return transform(raw_res) if transform is not None else {}
 
         if method == "Page.dispatchTapEvent":
@@ -5846,7 +7704,7 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                     self._raw.send(
                         "Input.dispatchTouchEvent",
                         {"type": t_type, "touchPoints": pts, "modifiers": mods},
-                        session=session_id,
+                        session=cdp_sid,
                         timeout=timeout,
                     )
             return {}
@@ -5914,23 +7772,67 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
             self._sync_fetch_domain(state, ctx)
             return {}
 
+        if method == "Network.setExtraHTTPHeaders":
+            state.page_extra_headers = _parse_extra_headers(p.get("headers"))
+            ctx = self._get_ctx(state.context_id)
+            merged = _merge_extra_http_headers(
+                ctx.extra_headers, state.page_extra_headers
+            )
+            for s in [cdp_sid, *list(state.child_sessions)]:
+                if merged or s in state.had_extra_headers:
+                    if merged:
+                        state.had_extra_headers.add(s)
+                    else:
+                        state.had_extra_headers.discard(s)
+                    try:
+                        self._raw.send(
+                            "Network.setExtraHTTPHeaders",
+                            {"headers": merged},
+                            session=s,
+                            timeout=timeout,
+                        )
+                    except juggler_conn.TargetClosedError:
+                        pass
+            for w_sid in list(state.worker_sessions):
+                if merged or w_sid in state.had_extra_headers:
+                    if merged:
+                        state.had_extra_headers.add(w_sid)
+                    else:
+                        state.had_extra_headers.discard(w_sid)
+                    try:
+                        self._raw.post(
+                            "Network.setExtraHTTPHeaders",
+                            {"headers": merged},
+                            session=w_sid,
+                        )
+                    except juggler_conn.TargetClosedError:
+                        pass
+            return {}
+
         if method == "Network.getResponseBody":
             req_id = p["requestId"]
-            req_sid = state.req_sessions.get(req_id, session_id)
+            cdp_req_id = state.j_to_cdp_req_id.get(req_id, req_id)
+            req_sid = state.req_sessions.get(req_id, cdp_sid)
             res: Optional[Dict[str, Any]] = None
             try:
                 res = self._raw.send(
                     "Network.getResponseBody",
-                    {"requestId": req_id},
+                    {"requestId": cdp_req_id},
                     session=req_sid,
                     timeout=timeout,
                 )
             except juggler_conn.ProtocolError as b_exc:
                 req_fid, is_nav = state.req_frames.get(req_id, ("", False))
-                if "No resource with given identifier found" not in str(b_exc) or (
-                    not is_nav and not state.child_sessions and not state.worker_sessions
-                ):
+                if "No resource with given identifier found" not in str(b_exc):
                     raise
+                if (
+                    not is_nav
+                    and not state.child_sessions
+                    and not state.worker_sessions
+                ):
+                    raise juggler_conn.ProtocolError(
+                        f"{b_exc} (page may have navigated away)"
+                    ) from b_exc
                 last_err: Exception = b_exc
                 wait_cap = min(float(timeout) if timeout else 2.5, 2.5)
                 deadline = time.monotonic() + wait_cap
@@ -5949,7 +7851,7 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                         try:
                             res = self._raw.send(
                                 "Network.getResponseBody",
-                                {"requestId": req_id},
+                                {"requestId": cdp_req_id},
                                 session=csid,
                                 timeout=min(1.5, max(0.2, deadline - time.monotonic())),
                             )
@@ -5965,6 +7867,10 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                     with self._ctx_cv:
                         self._ctx_cv.wait(timeout=min(0.025, rem))
                 if res is None:
+                    if "No resource with given identifier found" in str(last_err):
+                        raise juggler_conn.ProtocolError(
+                            f"{last_err} (page may have navigated away)"
+                        ) from last_err
                     raise last_err
             body = res.get("body") or ""
             if not res.get("base64Encoded"):
@@ -5974,7 +7880,7 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
         if method == "Network.resumeInterceptedRequest":
             net_id = p["requestId"]
             req_sid = state.paused_sessions.pop(
-                net_id, state.req_sessions.get(net_id, session_id)
+                net_id, state.req_sessions.get(net_id, cdp_sid)
             )
             fetch_id = state.paused_requests.pop(net_id, net_id)
             cp: Dict[str, Any] = {"requestId": fetch_id}
@@ -5985,7 +7891,7 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
             if p.get("postData") is not None:
                 cp["postData"] = p["postData"]
             if p.get("headers") is not None:
-                cp["headers"] = p["headers"]
+                cp["headers"] = _filter_safe_continue_headers(p["headers"])
             self._raw.send(
                 "Fetch.continueRequest", cp, session=req_sid, timeout=timeout
             )
@@ -5994,7 +7900,7 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
         if method == "Network.fulfillInterceptedRequest":
             net_id = p["requestId"]
             req_sid = state.paused_sessions.pop(
-                net_id, state.req_sessions.get(net_id, session_id)
+                net_id, state.req_sessions.get(net_id, cdp_sid)
             )
             fetch_id = state.paused_requests.pop(net_id, net_id)
             status_code = int(p.get("status") or 200)
@@ -6020,7 +7926,7 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
         if method == "Network.abortInterceptedRequest":
             net_id = p["requestId"]
             req_sid = state.paused_sessions.pop(
-                net_id, state.req_sessions.get(net_id, session_id)
+                net_id, state.req_sessions.get(net_id, cdp_sid)
             )
             fetch_id = state.paused_requests.pop(net_id, net_id)
             reason = _ABORT_REASON_MAP.get(
@@ -6052,13 +7958,23 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                 state.sent_requests.clear()
                 state.responded_requests.clear()
                 state.finished_requests.clear()
+                state.ignored_data_requests.clear()
                 state.completed_req_order.clear()
                 state.req_sessions.clear()
                 state.req_frames.clear()
                 state.req_loaders.clear()
                 state.req_types.clear()
+                state.redirect_counts.clear()
+                state.active_req_id.clear()
+                state.j_to_cdp_req_id.clear()
+                state.redirected_from.clear()
+                state.attempted_auth.clear()
+                state.response_extra_headers.clear()
+                state.response_extra_headers_size.clear()
+                state.response_headers_sizes.clear()
+                state.response_base_headers.clear()
         for net_id, fetch_id in paused:
-            req_sid = paused_sids.get(net_id) or req_sids.get(net_id) or state.session_id
+            req_sid = paused_sids.get(net_id) or req_sids.get(net_id) or self._active_cdp_sid(state)
             try:
                 self._raw.post(
                     "Fetch.failRequest",

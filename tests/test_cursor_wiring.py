@@ -1008,6 +1008,7 @@ _EXPECTED_SIGNATURE = [
     ("preload_newtab", inspect.Parameter.KEYWORD_ONLY),
     ("backend", inspect.Parameter.KEYWORD_ONLY),
     ("egress_drift", inspect.Parameter.KEYWORD_ONLY),
+    ("viewport", inspect.Parameter.KEYWORD_ONLY),
 ]
 
 

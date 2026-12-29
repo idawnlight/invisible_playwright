@@ -25,7 +25,7 @@ def test_raw_cdp_pipe_fail_sessions_pending_wakes_only_matching_sessions() -> No
 
         pipe.fail_sessions_pending({"sid-dead"}, "Target crashed")
 
-        with pytest.raises(juggler_conn.ProtocolError, match="Runtime.evaluate: Target crashed"):
+        with pytest.raises(juggler_conn.TargetClosedError, match="Page crashed"):
             pending_crashed.wait(timeout=0.5)
 
         assert not pending_alive._done.is_set()
@@ -99,12 +99,12 @@ def test_page_crash_aborts_inflight_rejects_renderer_calls_and_recovers_on_navig
 
     bridge._handle_cdp_event("page-1", "Inspector.targetCrashed", {})
 
-    assert raw.failed_batches == [({"page-1", "oopif-1"}, "Target crashed", False)]
+    assert raw.failed_batches == [({"page-1", "oopif-1"}, "Page crashed", True)]
     assert bridge._pages["page-1"].held_key_modifiers == {}
     assert ("Page.navigationAborted", {"frameId": "frame-main", "navigationId": "nav-inflight", "errorText": "Page crashed"}, "page-1") in events
     assert ("Page.crashed", {}, "page-1") in events
 
-    with pytest.raises(juggler_conn.ProtocolError, match="Target crashed"):
+    with pytest.raises(juggler_conn.TargetClosedError, match="Page crashed"):
         bridge.send(
             "Page.screenshot",
             {"clip": {"x": 0, "y": 0, "width": 100, "height": 100}},
@@ -112,7 +112,7 @@ def test_page_crash_aborts_inflight_rejects_renderer_calls_and_recovers_on_navig
             timeout=1.0,
         )
 
-    with pytest.raises(juggler_conn.ProtocolError, match="Target crashed"):
+    with pytest.raises(juggler_conn.TargetClosedError, match="Page crashed"):
         bridge.send_async("Page.dispatchKeyEvent", {"type": "keydown", "key": "a"}, session="page-1")
 
     # Browser-managed navigation clears crashed state so Sad Tab recovery works.
@@ -131,7 +131,7 @@ def test_oopif_crash_does_not_emit_top_level_page_crashed() -> None:
 
     bridge._handle_cdp_event("oopif-1", "Inspector.targetCrashed", {})
 
-    assert raw.failed_batches == [({"oopif-1"}, "Target crashed", False)]
+    assert raw.failed_batches == [({"oopif-1"}, "Page crashed", True)]
     assert all(ev[0] != "Page.crashed" for ev in events)
     assert "page-1" not in bridge._pages["page-1"].crashed_sessions
     assert "oopif-1" in bridge._pages["page-1"].crashed_sessions

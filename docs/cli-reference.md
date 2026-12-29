@@ -22,20 +22,21 @@ Ensures the selected backend's browser binary is downloaded, matches its sealed
 SHA256 (and BuildID / `omni.ja` for Firefox), and prints the executable's
 absolute path as the final line on stdout.
 
-- By default (`INVPW_BACKEND` unset or `firefox`), `fetch` verifies every cached
-  Firefox tree against the seal shipped in `invisible-core`, reports any stale
-  tree on stderr, and downloads `firefox-162.0.1-r2` if needed:
+- By default (`--backend firefox`, or `INVPW_BACKEND` unset/`firefox`), `fetch`
+  verifies every cached Firefox tree against the seal shipped in `invisible-core`,
+  reports any stale tree on stderr, and downloads `firefox-162.0.2-r1` if needed:
 
 ```bash
 FIREFOX_BIN="$(invisible-playwright fetch)"
 ```
 
-- When `INVPW_BACKEND=chromium` is set, `fetch` downloads and SHA256-verifies
-  the sealed Chromium release (`chromium-159.0.8154.112-r1`) and prints the
-  verified `chrome` binary path:
+- Pass `--backend chromium` (or set `INVPW_BACKEND=chromium`) to verify cached
+  Chromium trees and download `chromium-159.0.8154.112-r2`, or `--backend all`
+  to fetch both:
 
 ```bash
-CHROME_BIN="$(INVPW_BACKEND=chromium invisible-playwright fetch)"
+CHROME_BIN="$(invisible-playwright fetch --backend chromium)"
+invisible-playwright fetch --backend all
 ```
 
 Running `fetch` when the verified engine is already cached is a fast local
@@ -44,11 +45,12 @@ check with zero network traffic.
 ## `version`
 
 ```text
-invisible_playwright 0.65.2
-invisible_core       162.89.1   (declared: ==162.89.1)
-engine               firefox-162.0.1-r2  Firefox 162.0.1  build 20261221060000
-seal                 f2d67f740057  [.../invisible_core/seal.json]
-chromium_engine      chromium-159.0.8154.112-r1  Chromium 159.0.8154.112
+invisible_playwright 0.66.0
+invisible_core       162.90.0   (declared: ==162.90.0)
+engine               firefox-162.0.2-r1  Firefox 162.0.2  build 20261229103000
+seal                 <digest>  [.../invisible_core/seal.json]
+chromium_engine      chromium-159.0.8154.112-r2  Chromium 159.0.8154.112
+chromium_seal        <digest>  [packaged]
 engines              /home/you/.cache/invisible-playwright
 chromium_engines     /home/you/.cache/invisible-chromium
 state                /home/you/.cache/invisible-playwright

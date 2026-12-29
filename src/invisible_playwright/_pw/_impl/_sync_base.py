@@ -55,7 +55,24 @@ class EventInfo(Generic[T]):
         return cast(T, mapping.from_maybe_impl(self._future.result()))
 
     def _cancel(self) -> None:
+        # MODIFIED by invisible_playwright: retrieve any already-settled
+        # exception to prevent unretrieved-task warnings, and step the loop once
+        # after cancelling a pending wait so Waiter detaches listeners and
+        # timers immediately without masking the exception that exited the block.
+        if self._future.done():
+            if not self._future.cancelled():
+                self._future.exception()
+            return
         self._future.cancel()
+        loop = self._sync_base._loop
+        fiber = self._sync_base._dispatcher_fiber
+        if not loop.is_closed() and not fiber.dead:
+            step = loop.create_task(asyncio.sleep(0))
+            try:
+                wait_for_future(loop, fiber, step)
+            except BaseException:
+                if not step.done():
+                    step.cancel()
 
     def is_done(self) -> bool:
         return self._future.done()
@@ -69,11 +86,19 @@ class EventContextManager(Generic[T], AbstractContextManager):
         # The wait takes its first step before the body runs; see
         # AsyncEventContextManager.__aenter__(). The body of a sync block may make
         # no call at all, so the event loop gets a turn here.
+        # MODIFIED by invisible_playwright: check for closed loop or dead fiber
+        # before creating the sleep(0) task so no unawaited coroutine leaks.
         sync_base = self._event._sync_base
+        if sync_base._loop.is_closed():
+            self._event._cancel()
+            raise Error("Event loop is closed! Is Playwright already stopped?")
+        if sync_base._dispatcher_fiber.dead:
+            self._event._cancel()
+            raise connection_closed_error()
         wait_for_future(
             sync_base._loop,
             sync_base._dispatcher_fiber,
-            asyncio.ensure_future(asyncio.sleep(0)),
+            sync_base._loop.create_task(asyncio.sleep(0)),
         )
         return self._event
 

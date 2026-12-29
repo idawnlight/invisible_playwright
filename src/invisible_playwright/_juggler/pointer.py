@@ -320,6 +320,51 @@ def _inside(x: float, y: float, w: Optional[float], h: Optional[float]) -> bool:
     return 0.0 <= x < float(w) and 0.0 <= y < float(h)
 
 
+def _split_axis(delta: float, shares: Sequence[float]) -> List[float]:
+    """Partition `delta` across `shares` into whole-notch values >= 1.
+
+    Returns a list `out` matching `len(shares)` such that:
+      * `sum(out) == delta` exactly;
+      * for integer `delta`, every entry is a whole integer float;
+      * every non-zero entry has `abs(v) >= 1.0` whenever `abs(delta) >= 1.0`;
+      * a sub-1 fractional minor-axis delta is placed on a single notch rather
+        than split into smaller fractions.
+    """
+    n = len(shares)
+    if n == 0 or delta == 0.0:
+        return [0.0] * n
+    sign = 1.0 if delta > 0.0 else -1.0
+    mag = abs(delta)
+    if mag < 1.0:
+        best = max(range(n), key=lambda i: (shares[i], -i))
+        out = [0.0] * n
+        out[best] = float(delta)
+        return out
+    whole = int(mag)
+    frac = mag - whole
+    tot = sum(shares)
+    if whole < n:
+        chosen = sorted(range(n), key=lambda i: (-shares[i], i))[:whole]
+        counts = [0] * n
+        for idx in chosen:
+            counts[idx] = 1
+    else:
+        rem = whole - n
+        raw = [rem * (s / tot) for s in shares]
+        adds = [int(r) for r in raw]
+        leftover = rem - sum(adds)
+        order = sorted(range(n), key=lambda i: (-(raw[i] - adds[i]), i))
+        for idx in order[:leftover]:
+            adds[idx] += 1
+        counts = [1 + adds[i] for i in range(n)]
+    out = [sign * float(c) if c else 0.0 for c in counts]
+    if frac != 0.0:
+        target_idx = max(range(n), key=lambda i: (counts[i], -i))
+        others = sum(out[i] for i in range(n) if i != target_idx)
+        out[target_idx] = delta - others
+    return out
+
+
 class Pointer:
     """The hand of one page: what an action does with the pointer before it
     acts. Inert (`active` False) when the session did not ask for it, which
@@ -455,6 +500,33 @@ class Pointer:
         except _PROBE_ERRORS:
             return False
 
+    def _padding_origin(self, frame_id: str, handle: str, box: dict) -> Tuple[float, float]:
+        """Top-left of the element's padding box in main-frame coordinates.
+
+        Playwright's `position={x, y}` is measured from the padding box, while
+        `bounding_box()` reports the border box. Falls back to `(box["x"],
+        box["y"])` when the injected stand-in does not expose `padding_box_origin`.
+        """
+        fn = getattr(self.injected, "padding_box_origin", None)
+        if callable(fn):
+            try:
+                origin = fn(frame_id, handle)
+                if origin is not None:
+                    return (float(origin[0]), float(origin[1]))
+            except _PROBE_ERRORS:
+                pass
+        return (float(box["x"]), float(box["y"]))
+
+    def _is_clipped(self, frame_id: str, handle: str,
+                    rect: Optional[dict] = None) -> bool:
+        fn = getattr(self.injected, "is_clipped_by_scroll_container", None)
+        if not callable(fn):
+            return False
+        try:
+            return bool(fn(frame_id, handle, rect))
+        except _PROBE_ERRORS:
+            return False
+
     def _still_lands(self, frame_id: str, selector: str, element: Optional[str],
                      override: Dict[str, float]) -> bool:
         """Does the chosen landing (``override``, an offset in the element's box) still land on the element, on the box measured again now?
@@ -463,26 +535,60 @@ class Pointer:
         if handle is None or box is None:
             return False
         try:
-            return self._hits(frame_id, handle, box["x"] + float(override["x"]), box["y"] + float(override["y"]))
+            px, py = self._padding_origin(frame_id, handle, box)
+            return self._hits(frame_id, handle, px + float(override["x"]), py + float(override["y"]))
         finally:
             if element is None:  # a node the caller holds stays the caller's
                 self._dispose(frame_id, handle)
 
     def _choose_landing(self, frame_id: str, selector: str,
                         position: Optional[dict],
-                        element: Optional[str] = None) -> Optional[_Aim]:
+                        element: Optional[str] = None, *,
+                        scroll_if_needed: bool = False) -> Optional[_Aim]:
         """Pick the point on the element this action will land on."""
         hand = self.hand
         handle, box = self._element_box(frame_id, selector, element)
         if handle is None or box is None:
             return None
         try:
-            if isinstance(position, dict) and "x" in position and "y" in position:
+            has_pos = isinstance(position, dict) and "x" in position and "y" in position
+            if scroll_if_needed:
+                if has_pos:
+                    px0, py0 = self._padding_origin(frame_id, handle, box)
+                    cx = px0 + float(position["x"])
+                    cy = py0 + float(position["y"])
+                    scroll_rect: Optional[dict] = {
+                        "x": cx - float(box["x"]),
+                        "y": cy - float(box["y"]),
+                        "width": 0,
+                        "height": 0,
+                    }
+                else:
+                    cx = box["x"] + box["width"] / 2.0
+                    cy = box["y"] + box["height"] / 2.0
+                    scroll_rect = None
+                w, h = self._viewport()
+                if not _inside(cx, cy, w, h) or self._is_clipped(frame_id, handle, scroll_rect):
+                    scroll_fn = getattr(self.injected, "scroll_into_view", None)
+                    if callable(scroll_fn):
+                        try:
+                            if scroll_rect is None:
+                                scroll_fn(frame_id, handle)
+                            else:
+                                scroll_fn(frame_id, handle, scroll_rect)
+                            box = self.injected.bounding_box(frame_id, handle)
+                        except _PROBE_ERRORS:
+                            return None
+                        if not box:
+                            return None
+
+            px, py = self._padding_origin(frame_id, handle, box)
+            if has_pos:
                 # The caller aimed explicitly. Honour it exactly and override
                 # nothing: choosing our own point here would silently move a
                 # click the caller had every reason to think was pinned.
-                return _Aim(box, (box["x"] + float(position["x"]),
-                                  box["y"] + float(position["y"])), None)
+                return _Aim(box, (px + float(position["x"]),
+                                  py + float(position["y"])), None)
 
             landing = landing_point(
                 (box["x"], box["y"], box["width"], box["height"]),
@@ -495,8 +601,8 @@ class Pointer:
                 and box["height"] >= _LANDING_MIN_BOX_PX
                 and self._hits(frame_id, handle, landing[0], landing[1])
             ):
-                return _Aim(box, landing, {"x": landing[0] - box["x"],
-                                           "y": landing[1] - box["y"]})
+                return _Aim(box, landing, {"x": landing[0] - px,
+                                           "y": landing[1] - py})
             # The off-centre point missed the element (it is not a rectangle,
             # or it is too small for the spread to be safe). Fall back to the
             # centre and do NOT override: an override naming a point that
@@ -628,16 +734,28 @@ class Pointer:
         hand.busy = True
         hand.action += 1
         try:
-            aim = self._choose_landing(frame_id, selector, position, element)
+            aim = self._choose_landing(
+                frame_id, selector, position, element, scroll_if_needed=True,
+            )
             if aim is None:
                 return None
             w, h = self._viewport()
             if not _inside(aim.landing[0], aim.landing[1], w, h):
-                # The element is off-screen; the action is about to scroll it
-                # into view and we would be aiming at where it used to be. Let
-                # the action place the pointer itself this once.
+                # Still off-screen after attempting scroll (e.g. non-scrollable
+                # document or test fake without scroll): let the action handle it.
                 return None
-            self._walk_onto(aim)
+            try:
+                self._walk_onto(aim)
+            except _PROBE_ERRORS as exc:
+                # Keep the chosen off-centre landing override even when the
+                # approach walk could not be confirmed: dropping back to None
+                # would send the click to the exact geometric centre.
+                _cursor._warn_once(
+                    "approach-failed",
+                    "the cursor approach raised (%s: %s); the action itself is "
+                    "unaffected and ran normally. Please report this."
+                    % (type(exc).__name__, exc),
+                )
             return aim.override
         finally:
             hand.busy = False
@@ -794,6 +912,66 @@ class Pointer:
         finally:
             self.hand.synced = getattr(self.actions, "position", None)
 
+    def drag(
+        self,
+        src_frame_id: str,
+        src_selector: str,
+        src_position: Optional[dict],
+        dst_frame_id: str,
+        dst_selector: str,
+        dst_position: Optional[dict],
+        timeout: Optional[float],
+        run: Callable[[Optional[dict], Optional[dict], Optional[float]], Any],
+    ) -> Any:
+        """Coordinate a humanised `drag_and_drop` with the page's hand.
+
+        Seeds `Actions.position` from `_here()` (so the first drag on a page
+        never departs from `(0, 0)`), picks off-centre padding-box landing
+        offsets with offscreen scroll-first when caller positions are omitted,
+        and updates the hand's coordinates and timestamp after the drop.
+        """
+        hand = self.hand
+        if hand is None or hand.busy:
+            return run(src_position, dst_position, timeout)
+        hand.busy = True
+        hand.action += 1
+        try:
+            hx, hy = self._here()
+            if getattr(self.actions, "position", None) != (hx, hy):
+                self.actions.position = (hx, hy)
+                hand.synced = self.actions.position
+            chosen_src = src_position
+            if chosen_src is None:
+                try:
+                    src_aim = self._choose_landing(
+                        src_frame_id, src_selector, None, scroll_if_needed=True,
+                    )
+                    if src_aim is not None and src_aim.override is not None:
+                        chosen_src = src_aim.override
+                except _PROBE_ERRORS:
+                    pass
+            chosen_dst = dst_position
+            if chosen_dst is None:
+                hand.action += 1
+                try:
+                    dst_aim = self._choose_landing(
+                        dst_frame_id, dst_selector, None, scroll_if_needed=True,
+                    )
+                    if dst_aim is not None and dst_aim.override is not None:
+                        chosen_dst = dst_aim.override
+                except _PROBE_ERRORS:
+                    pass
+            try:
+                return run(chosen_src, chosen_dst, timeout)
+            finally:
+                now = getattr(self.actions, "position", None)
+                if now is not None:
+                    hand.x, hand.y = float(now[0]), float(now[1])
+                    hand.synced = now
+                hand.last_event_at = _CLOCK.now()
+        finally:
+            hand.busy = False
+
     def wheel(self, dx: float, dy: float) -> bool:
         """`Mouse.wheel` as a burst of detents with the hand on the mouse.
         True when it was done here; False means the caller sends the plain
@@ -832,9 +1010,12 @@ class Pointer:
         total = abs(delta_x) + abs(delta_y)
         if total < 1.0:
             return []
+        max_axis = int(max(abs(delta_x), abs(delta_y)))
+        if max_axis < 2:
+            return []
         notch = 100.0
         max_ticks = max(1, int(hand.max_seconds * 1000.0 / 90.0))
-        ticks = int(max(1, min(round(total / notch), max_ticks, 24)))
+        ticks = int(max(1, min(round(total / notch), max_ticks, 24, max_axis)))
         if ticks < 2:
             return []
         bounds = self._bounds()
@@ -847,23 +1028,17 @@ class Pointer:
         tot = sum(shares)
         if not shares or tot <= 0:
             return []
+        xs = _split_axis(delta_x, shares)
+        ys = _split_axis(delta_y, shares)
         out: List[Any] = []
-        used_x = used_y = 0.0
-        seen = 0
+        idx = 0
         for s in steps:
             if s.kind != "wheel":
                 out.append(s)
                 continue
-            seen += 1
-            if seen == len(shares):  # the last notch absorbs the rounding
-                dx, dy = delta_x - used_x, delta_y - used_y
-            else:
-                frac = s.dy / tot
-                dx, dy = delta_x * frac, delta_y * frac
-            used_x += dx
-            used_y += dy
             out.append(Step(x=s.x, y=s.y, delay_ms=s.delay_ms,
-                            kind="wheel", dx=dx, dy=dy))
+                            kind="wheel", dx=xs[idx], dy=ys[idx]))
+            idx += 1
         return out
 
     def move(self, x: float, y: float) -> None:

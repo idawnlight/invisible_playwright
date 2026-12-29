@@ -41,6 +41,14 @@ every other event unchanged; the latency draws follow the event ordinal); the
 other three sessions are identical event for event, and the generator checks
 that before it writes:
     PYTHONPATH=<this tree>/src python tests/data/pointer_golden_origin.py --revise-standstill
+
+REVISION 3 (wave-a-s5): `Pointer._scroll_plan` partitions each axis into whole
+notches >= 1 (`_split_axis`) whose sum matches the caller's delta exactly,
+eliminating fractional wheel deltas (`90.4494...` -> `90.0`). Only the
+`deltaX`/`deltaY` fields of the `Page.dispatchWheelEvent` entries in
+`explicit_pointer` change (same count, timestamps, coordinates, latencies, and
+exact per-burst totals); the other three sessions are byte-for-byte unchanged:
+    PYTHONPATH=<this tree>/src python tests/data/pointer_golden_origin.py --revise-whole-wheel
 """
 import asyncio
 import json
@@ -409,6 +417,62 @@ def revise_standstill(path):
     })
 
 
+def revise_whole_wheel(path):
+    """Update `explicit_pointer` wheel deltas after `_split_axis` whole-notch rounding.
+
+    Refuses unless every other session is identical event for event, every
+    non-wheel event in `explicit_pointer` is identical, every wheel event keeps
+    the exact same timestamp/coordinates/latency, every non-zero wheel delta is
+    a whole integer with abs(v) >= 1, and the summed deltas match the old golden.
+    """
+    import pathlib
+    root = pathlib.Path(__file__).resolve().parents[2]
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+
+    gp = pathlib.Path(path)
+    with open(gp, newline="", encoding="utf-8") as fh:
+        text = fh.read()
+    g = json.loads(text)
+    assert dump_golden(g) == text, \
+        "the writer does not reproduce the file: refusing to rewrite it"
+    name = "explicit_pointer"
+    old = g["scenarios"][name]["engine_events"]
+    for other, sc in g["scenarios"].items():
+        if other != name:
+            assert _server_session(sc["spec"], other) == sc["engine_events"], \
+                "session %s is not what the file holds: refusing" % other
+    new = _server_session(g["scenarios"][name]["spec"], name)
+    assert len(new) == len(old), "event count changed: %d vs %d" % (len(new), len(old))
+    old_sum_x = old_sum_y = new_sum_x = new_sum_y = 0.0
+    for a, b in zip(old, new):
+        if a["m"] != "Page.dispatchWheelEvent":
+            assert a == b, "non-wheel event differed: %r vs %r" % (a, b)
+            continue
+        assert {k: v for k, v in a.items() if k not in ("deltaX", "deltaY")} == \
+               {k: v for k, v in b.items() if k not in ("deltaX", "deltaY")}, (a, b)
+        for axis in ("deltaX", "deltaY"):
+            v = b[axis]
+            assert v == int(v), "non-integer wheel notch: %r" % (b,)
+            if v != 0.0:
+                assert abs(v) >= 1.0, "sub-1 wheel notch: %r" % (b,)
+        old_sum_x += a["deltaX"]
+        old_sum_y += a["deltaY"]
+        new_sum_x += b["deltaX"]
+        new_sum_y += b["deltaY"]
+    assert abs(old_sum_x - new_sum_x) < 1e-9, (old_sum_x, new_sum_x)
+    assert abs(old_sum_y - new_sum_y) < 1e-9, (old_sum_y, new_sum_y)
+    g["scenarios"][name]["engine_events"] = new
+    g["_origin"].setdefault("revisions", []).append({
+        "what": "explicit_pointer: mouse.wheel emits whole-integer notches >= 1 summing exactly to the requested delta",
+        "why": "Pointer._scroll_plan used floating-point shares that could produce fractional or sub-1 wheel notches",
+        "change": "only deltaX/deltaY on Page.dispatchWheelEvent entries in explicit_pointer become whole integers with identical sums; all other fields and the other three sessions are unchanged",
+        "generator": "tests/data/pointer_golden_origin.py --revise-whole-wheel, run against wave-a-s5",
+    })
+    with open(gp, "w", newline="", encoding="utf-8") as fh:
+        fh.write(dump_golden(g))
+
+
 def from_current(out_path):
     """The current server's run of every session of the golden, written to `out_path` in the golden's layout. Never over the
     golden itself. True when every session is what the golden holds, event for event, latency included."""
@@ -439,7 +503,8 @@ def from_current(out_path):
 if __name__ == "__main__":
     import pathlib
     for flag, fn in (("--revise-mouse-click", revise_mouse_click),
-                     ("--revise-standstill", revise_standstill)):
+                     ("--revise-standstill", revise_standstill),
+                     ("--revise-whole-wheel", revise_whole_wheel)):
         if flag in sys.argv:
             i = sys.argv.index(flag)
             fn(sys.argv[i + 1] if len(sys.argv) > i + 1 else

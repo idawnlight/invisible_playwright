@@ -454,26 +454,40 @@ def test_the_PAGE_still_sees_nothing_of_a_closed_root(firefox_binary, monkeypatc
 
 @pytest.mark.e2e
 def test_content_SERIALISES_shadow_roots_including_closed_ones(firefox_binary, monkeypatch):
-    """⛔ Side B of the research, and what forking the client unlocked.
+    """Verify Playwright 1.66 `page.content(include_shadow=...)` parity AND
+    utility-world `InjectedScript.content(..., include_shadow=True)` closed/nested
+    shadow-root serialization.
 
-    Upstream serialises with `documentElement.outerHTML`, which walks the light
-    DOM only: every shadow root comes back as an empty host. This asserts the
-    divergence is real and complete - open, closed, and a root NESTED inside a
-    closed one, which is where a depth-one walk would look right and be wrong.
+    Playwright 1.66 specifies `page.content()` as light DOM only and
+    `page.content(include_shadow=True)` as light DOM + open shadow roots, while
+    `InjectedScript.content(..., include_shadow=True)` also walks closed and
+    nested closed shadow roots from the utility world.
     """
     srv = LocalServer(("127.0.0.1", 0), _serve(SHADOW))
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     url = "http://127.0.0.1:%d/" % srv.server_address[1]
     from invisible_playwright import InvisiblePlaywright
     try:
-        with InvisiblePlaywright(seed=42, binary_path=firefox_binary,
-                                 headless=True) as browser:
+        session = InvisiblePlaywright(seed=42, binary_path=firefox_binary,
+                                      headless=True)
+        with session as browser:
             page = browser.new_page()
             page.goto(url)
-            html = page.content()
+            light = page.content()
+            assert "shadowrootmode" not in light, (
+                "default page.content() must return light DOM only: %s" % light[:400])
+            open_html = page.content(include_shadow=True)
+            assert 'shadowrootmode="open"' in open_html, (
+                "page.content(include_shadow=True) missed open shadow root: %s" % open_html[:400])
+            assert "open text" in open_html, "the OPEN root was not serialised"
+            assert 'shadowrootmode="closed"' not in open_html, (
+                "Playwright 1.66 page.content(include_shadow=True) must not expose closed shadow roots")
+            dispatcher = session._live_browser_dispatcher()
+            assert dispatcher is not None
+            page_disp = dispatcher.server.object(page._impl_obj._guid)
+            html = page_disp.injected.content(page_disp.frame.frame_id, include_shadow=True)
             assert "hidden text" in html, (
                 "the CLOSED root was not serialised: %s" % html[:400])
-            assert "open text" in html, "the OPEN root was not serialised"
             assert "two levels down" in html, (
                 "the nested root was not serialised: the walk stops at depth "
                 "one, which looks right and is not")
@@ -624,16 +638,24 @@ def test_an_unanswered_dialog_is_dismissed_by_the_client(firefox_binary, monkeyp
 # ── context and page surfaces ───────────────────────────────────────────────
 
 def test_clearing_cookies_with_a_FILTER_is_refused_not_widened():
-    """⛔ The engine command clears the WHOLE context and takes no filter.
-    Honouring a filtered request by clearing everything is worse than
-    refusing: the caller asked to remove one cookie and would lose the
-    session."""
-    from invisible_playwright._juggler.dispatcher import ProtocolException
+    """Filtered clear_cookies must never widen to Browser.clearCookies; it
+    reads cookies and expires only the matching subset via Browser.setCookies."""
     from invisible_playwright._juggler.server import BrowserContextDispatcher
-    method = BrowserContextDispatcher.op_clear_cookies
-    with pytest.raises(ProtocolException) as failure:
-        method(object(), {"name": "session"})
-    assert "whole context" in str(failure.value)
+    sent = []
+    ctx = object.__new__(BrowserContextDispatcher)
+    sample = [
+        {"name": "session", "value": "s1", "domain": "example.test", "path": "/", "httpOnly": False, "secure": False},
+        {"name": "other", "value": "o1", "domain": "example.test", "path": "/", "httpOnly": False, "secure": False},
+    ]
+    def _fake_send(method, payload):
+        sent.append((method, payload))
+        if method == "Browser.getCookies":
+            return {"cookies": sample}
+        return {}
+    ctx._browser_send = _fake_send  # type: ignore[method-assign]
+    ctx.op_clear_cookies({"name": "session"})
+    assert [m for m, _ in sent] == ["Browser.getCookies", "Browser.setCookies"]
+    assert [c["name"] for c in sent[1][1]["cookies"]] == ["session"]
 
 
 @pytest.mark.e2e

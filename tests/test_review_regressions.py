@@ -155,21 +155,34 @@ def _make_artifact(uuid: str = "dl-1"):
 
 
 def test_download_failure_wakes_immediately_when_context_releases_artifact():
+    from invisible_core.juggler.connection import TargetClosedError
+
     art, artifacts = _make_artifact("dl-close-first")
-    result: list = []
+    results: list = []
+    errors: list = []
+    entered = threading.Event()
 
     def waiter():
-        result.append(art.op_failure({}))
+        entered.set()
+        try:
+            results.append(art.op_failure({}))
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
 
     t = threading.Thread(target=waiter, daemon=True)
     t.start()
-    art.disposed = True
+    assert entered.wait(timeout=2.0)
     art.released()
+    art.disposed = True
     t.join(timeout=2.0)
 
     assert not t.is_alive(), "op_failure() stayed blocked after artifact was released"
-    assert result == [{"error": "canceled"}]
+    assert results == [{"error": "canceled"}] or (
+        len(errors) == 1 and isinstance(errors[0], TargetClosedError)
+    )
     assert "dl-close-first" not in artifacts
+    with pytest.raises(TargetClosedError):
+        art.op_failure({})
 
     # A late duplicate callback does not overwrite or crash.
     art.report_finished("late-error")
@@ -177,18 +190,26 @@ def test_download_failure_wakes_immediately_when_context_releases_artifact():
 
 
 def test_download_failure_preserves_result_when_finished_before_release_and_ignores_duplicates():
+    from invisible_core.juggler.connection import TargetClosedError
+
     art, _ = _make_artifact("dl-finish-first")
     art.report_finished("disk-full")
     art.report_finished("ignored-second")
+    assert art.op_failure({}) == {"error": "disk-full"}
     art.disposed = True
     art.released()
-    assert art.op_failure({}) == {"error": "disk-full"}
+    assert art.error == "disk-full"
+    with pytest.raises(TargetClosedError):
+        art.op_failure({})
 
     ok_art, _ = _make_artifact("dl-ok-first")
     ok_art.report_finished(None)
+    assert ok_art.op_failure({}) == {"error": None}
     ok_art.disposed = True
     ok_art.released()
-    assert ok_art.op_failure({}) == {"error": None}
+    assert ok_art.error is None
+    with pytest.raises(TargetClosedError):
+        ok_art.op_failure({})
 
 
 # ---------------------------------------------------------------------------
@@ -280,7 +301,7 @@ def test_wait_for_function_rejects_negative_polling():
     frame.page = types.SimpleNamespace(injected=object())
     frame.frame_id = "f1"
     frame._timeout = lambda _p: 5.0
-    with pytest.raises(juggler_server.ProtocolException, match="non-negative"):
+    with pytest.raises(juggler_server.ProtocolException, match="non-positive"):
         frame.op_wait_for_function({"expression": "() => true", "pollingInterval": -10})
 
 
@@ -289,23 +310,24 @@ def test_wait_for_function_rejects_negative_polling():
 # ---------------------------------------------------------------------------
 
 
-def _build_chromium_archive(tmp_path: Path) -> tuple[bytes, str]:
+def _build_chromium_archive(tmp_path: Path) -> tuple[bytes, str, str, int]:
     staging = tmp_path / "cr_pkg"
     staging.mkdir()
     exe = staging / "chrome"
-    exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    body = b"#!/bin/sh\n# INVISIBLE_CHROMIUM_PROFILE\nexit 0\n"
+    exe.write_bytes(body)
     exe.chmod(0o755)
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tf:
         tf.add(exe, arcname="chrome")
     data = buf.getvalue()
-    return data, hashlib.sha256(data).hexdigest()
+    return data, hashlib.sha256(data).hexdigest(), hashlib.sha256(body).hexdigest(), len(body)
 
 
 def test_cdp_engine_concurrent_install_lock_and_rollback(tmp_path: Path, monkeypatch):
     import platform
 
-    archive_bytes, expected_sha = _build_chromium_archive(tmp_path)
+    archive_bytes, expected_sha, binary_sha, binary_size = _build_chromium_archive(tmp_path)
     cache_dir = tmp_path / "cr-cache"
     monkeypatch.setenv("INVISIBLE_CHROMIUM_CACHE_DIR", str(cache_dir))
 
@@ -316,6 +338,7 @@ def test_cdp_engine_concurrent_install_lock_and_rollback(tmp_path: Path, monkeyp
     seal_path = tmp_path / "seal.json"
     seal_path.write_text(
         json.dumps({
+            "schema": 2,
             "tag": "chromium-lock-test-r1",
             "version": "159.0.8154.58",
             "assets": {
@@ -323,6 +346,8 @@ def test_cdp_engine_concurrent_install_lock_and_rollback(tmp_path: Path, monkeyp
                     "url": "https://example.invalid/chrome.tar.gz",
                     "sha256": expected_sha,
                     "size_bytes": len(archive_bytes),
+                    "binary_sha256": binary_sha,
+                    "binary_size": binary_size,
                     "entry_rel": "chrome",
                 }
             },

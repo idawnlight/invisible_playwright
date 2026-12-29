@@ -209,8 +209,7 @@ def test_a_handle_nested_in_an_object_and_an_array_reaches_the_page_through_the_
                   {"k": "list", "v": {"a": [{"h": 1}, {"n": 2}], "id": 2}}], "id": 1}
     evaluate(page, arg(tree, first.guid, second.guid))
     spec, objects = the_spec(engine)
-    assert spec == {"o": [{"k": "el", "v": {"h": 0}},
-                          {"k": "list", "v": {"a": [{"h": 1}, 2], "id": 2}}], "id": 1}
+    assert spec == ["o", "el", {"h": 0}, "list", ["a", {"h": 1}, 2]]
     assert objects == [{"objectId": "obj-9"}, {"objectId": "obj-10"}]
     assert the_function_call(engine)[3] == [{"objectId": "the-function"}, {"objectId": "decoded"}]
     assert engine.log.index(engine.decoders()[0]) < engine.log.index(engine.callers()[0])
@@ -221,7 +220,7 @@ def test_a_handle_the_page_asks_for_twice_is_one_object(page, engine):
     made = handle(page, "main", "u-1")
     evaluate(page, arg({"a": [{"h": 0}, {"h": 1}], "id": 1}, made.guid, made.guid))
     spec, objects = the_spec(engine)
-    assert spec["a"][0] == {"h": 0} and spec["a"][1] == {"h": 0} and objects == [{"objectId": "copy-u-1"}]
+    assert spec == ["a", {"h": 0}, {"h": 0}] and objects == [{"objectId": "copy-u-1"}]
     assert engine.log.count(("node_to_caller", "main", "u-1")) == 1
 
 
@@ -255,7 +254,7 @@ def test_a_primitive_handle_of_the_callers_world_is_inlined_as_its_value(page, e
     engine.log.clear()
     evaluate(page, arg({"a": [{"h": 0}], "id": 1}, made.guid))
     spec, objects = the_spec(engine)
-    assert spec == {"a": [nested], "id": 1} and objects == []
+    assert spec == ["a", nested] and objects == []
 
 
 # --- the stock texts of a handle that cannot be used ---------------------------------------------------------------------------
@@ -326,19 +325,19 @@ FORMS = [
      {"e": {"m": "boom", "n": "ValueError", "s": "ValueError: boom\nTraceback (most recent call last)"}}),
     ("error-without-a-stack", {"e": {"m": "boom", "n": "Error", "s": ""}}, {"e": {"m": "boom", "n": "Error", "s": "Error: boom\n"}}),
     ("typed-array", {"ta": {"b": "AQID", "k": "ui8"}}, {"ta": {"b": "AQID", "k": "ui8"}}),
-    ("bigint-in-an-array", {"a": [{"bi": "12345678901234567890"}], "id": 1}, {"a": [{"bi": "12345678901234567890"}], "id": 1}),
+    ("bigint-in-an-array", {"a": [{"bi": "12345678901234567890"}], "id": 1}, ["a", {"bi": "12345678901234567890"}]),
     ("tags-stripped", {"a": [{"s": "x"}, {"n": 1}, {"b": True}, {"n": 1.5}, {"v": "null"}, {"v": "undefined"}], "id": 1},
-     {"a": ["x", 1, True, 1.5, {"v": "null"}, {"v": "undefined"}], "id": 1}),
+     ["a", "x", 1, True, 1.5, {"v": "null"}, {"v": "undefined"}]),
     ("nan-inside", {"a": [{"v": "NaN"}, {"v": "Infinity"}, {"v": "-Infinity"}, {"v": "-0"}], "id": 1},
-     {"a": [{"v": "NaN"}, {"v": "Infinity"}, {"v": "-Infinity"}, {"v": "-0"}], "id": 1}),
+     ["a", {"v": "NaN"}, {"v": "Infinity"}, {"v": "-Infinity"}, {"v": "-0"}]),
     ("undefined-in-an-object", {"o": [{"k": "a", "v": {"n": 1}}, {"k": "u", "v": {"v": "undefined"}}], "id": 1},
-     {"o": [{"k": "a", "v": 1}, {"k": "u", "v": {"v": "undefined"}}], "id": 1}),
-    ("undefined-in-an-array", {"a": [{"v": "undefined"}], "id": 1}, {"a": [{"v": "undefined"}], "id": 1}),
+     ["o", "a", 1, "u", {"v": "undefined"}]),
+    ("undefined-in-an-array", {"a": [{"v": "undefined"}], "id": 1}, ["a", {"v": "undefined"}]),
     ("a-repeat", {"o": [{"k": "x", "v": {"o": [{"k": "n", "v": {"n": 1}}], "id": 2}}, {"k": "y", "v": {"ref": 2}}], "id": 1},
-     {"o": [{"k": "x", "v": {"o": [{"k": "n", "v": 1}], "id": 2}}, {"k": "y", "v": {"ref": 2}}], "id": 1}),
-    ("a-cycle", {"o": [{"k": "self", "v": {"ref": 1}}], "id": 1}, {"o": [{"k": "self", "v": {"ref": 1}}], "id": 1}),
+     ["o", "x", ["o", "n", 1], "y", {"ref": 2}]),
+    ("a-cycle", {"o": [{"k": "self", "v": {"ref": 1}}], "id": 1}, ["o", "self", {"ref": 1}]),
     ("a-key-the-page-skips", {"o": [{"k": "__proto__", "v": {"n": 1}}, {"k": "a", "v": {"n": 2}}], "id": 1},
-     {"o": [{"k": "__proto__", "v": 1}, {"k": "a", "v": 2}], "id": 1}),
+     ["o", "__proto__", 1, "a", 2]),
 ]
 
 
@@ -473,11 +472,7 @@ def test_the_decoder_declaration_holds_the_text_of_stock_s_parse_function(page, 
         bundle_path = None
     if bundle_path is not None and bundle_path.exists():
         bundle_text = bundle_path.read_text(encoding="utf-8")
-        # Playwright 1.66 switched its internal Node-to-page parseEvaluationResultValue
-        # helper to compact array-tagged tuples (`["a", ...]`), while our server and
-        # `injected.js` decode object-tagged protocol specs; keep typed-array decoders
-        # pinned verbatim against the installed bundle too.
-        for pattern in PIECES[:2]:
+        for pattern in PIECES:
             assert _contains(lines, _piece(bundle_text, pattern)), "coreBundle.js: %s is not in the decoder" % pattern
     assert re.match(r"\(spec, \.\.\.handles\) =>", declaration.strip()), declaration[:60]
     assert lines[-2:] == ["return parseEvaluationResultValue(spec, handles);", "}"], lines[-3:]
@@ -810,7 +805,11 @@ def test_the_decoder_runs_in_the_callers_world_and_leaves_no_global(page, entry)
     assert [e for e in engine.log if e[0] == "evaluate" and "parseEvaluationResultValue" in e[2]] == [], "no script is evaluated to define the decoder"
     declaration = engine.decoders()[0][2]
     assert re.search(r"\b(window|globalThis|self|top|this)\b\s*(\.|\[)[^;\n]*=(?!=)", declaration) is None, "the decoder writes a global"
-    assert not re.search(r"\b(globalThis|window\.|self\.)", declaration)
+    assert not re.search(r"\b(window\.|self\.)", declaration)
+    # Playwright 1.66's verbatim parseEvaluationResultValue contains one read-only
+    # `globalThis[kBindingsControllerProperty].callBinding(...)` inside the unused `fn` branch.
+    without_fn_read = declaration.replace("globalThis[kBindingsControllerProperty].callBinding", "")
+    assert not re.search(r"\bglobalThis\b", without_fn_read)
     assert ("release", THE_CALLERS_WORLD, "decoded") in engine.log
 
 

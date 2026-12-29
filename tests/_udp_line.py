@@ -92,8 +92,8 @@ def record_declared(monkeypatch: Any) -> None:
         return
     real = _udp_exit._command
 
-    def spy(proxy: Dict[str, Any], udp: Any) -> Optional[Dict[str, Any]]:
-        command = real(proxy, udp)
+    def spy(proxy: Dict[str, Any], udp: Any, **kwargs: Any) -> Optional[Dict[str, Any]]:
+        command = real(proxy, udp, **kwargs)
         if command is not None and "udp" in command:
             DECLARED.setdefault(proxy.get("server"), []).append(command["udp"])
         return command

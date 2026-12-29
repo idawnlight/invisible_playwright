@@ -101,7 +101,6 @@ OUTSIDE = {
     "defaultUserAgentForTest":         "the driver's WebSocket server, which is what is being removed",
     "disconnectFromReusedContext":     "the driver's WebSocket server, which is what is being removed",
     "ensureOpened":                    "the driver's WebSocket server, which is what is being removed",
-    "killForTests":                    "the driver's WebSocket server, which is what is being removed",
     "newContextForReuse":              "the driver's WebSocket server, which is what is being removed",
     "sendToPage":                      "the driver's WebSocket server, which is what is being removed",
     "sendToServer":                    "the driver's WebSocket server, which is what is being removed",
@@ -135,6 +134,8 @@ OUTSIDE = {
     "screencastSetOverlayVisible":     "video",
     "screencastShowActions":           "video",
     "screencastShowOverlay":           "video",
+    # WebSocket routing
+    "setWebSocketInterceptionPatterns": "WebSocket routing",
 }
 
 #: ⛔ ANSWERED THOUGH OUTSIDE. These are the ones the CLIENT sends on its own
@@ -175,7 +176,6 @@ COURTESY = {
 #: revisit on our own: honouring them would mean inventing an answer.
 NO_ENGINE_COMMAND = {
     "drop",
-    "setWebSocketInterceptionPatterns",
 }
 
 #: Decided when the injected script is BUILT, so a later call cannot change it.
@@ -187,9 +187,7 @@ FIXED_AT_BUILD = {
 
 #: Our debt, plainly. Nothing external blocks these: they are not written yet.
 #: This set is the honest list of what "100% compatible" does not cover today.
-NOT_WIRED_YET = {
-    "setExtraHTTPHeaders",
-}
+NOT_WIRED_YET: set = set()
 
 #: Written, wired, and WITHDRAWN: the engine answers, and what it leaves behind
 #: makes the method worse than its absence.

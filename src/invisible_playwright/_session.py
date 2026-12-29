@@ -21,18 +21,31 @@ the two classes is `await`, and nothing else belongs in this file.
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 import os
 from ._cursor import (ENGINE_PYTHON,
                       enable_for as _enable_cursor_engine,
                       max_seconds_for as _cursor_max_seconds)
 from ._engine import resolve_executable
-from ._juggler.server import (COMPOSED_PREF, MOTION_BUDGET_PREF, POINTER_PREF, SESSION_SEED_PREF, UDP_EXIT_PREF, UDP_STUN_PREF,
+from ._juggler.server import (COMPOSED_PREF, MOTION_BUDGET_PREF, PERSONA_FILE_PREF, PERSONA_SNAPSHOT_PREF, POINTER_PREF,
+                              SESSION_SEED_PREF, UDP_EXIT_PREF, UDP_STUN_PREF,
                               declared_viewport, merged_context_kwargs)
 from pathlib import Path
 from typing import Any, Dict, NamedTuple, Optional, Union
 
-from invisible_core import compose_session_prefs, context_geometry, make_virtual_display
+from invisible_core import (
+    COMPOSER_STAMP_PREF,
+    CURRENT_COMPOSER_STAMP,
+    SessionLocale,
+    compose_session_prefs,
+    context_geometry,
+    initial_persona_snapshot,
+    make_virtual_display,
+    validate_windows_timezone,
+    write_persona_file,
+)
+from invisible_core.juggler.keyboard import KEYBOARD_LAYOUT_PREF
 from invisible_core.launch import (FontManifestMismatch,
                                    build_launch_env,
                                    cached_font_manifest_path,
@@ -40,9 +53,11 @@ from invisible_core.launch import (FontManifestMismatch,
 
 __all__ = ["BACKEND_ENV", "SUPPORTED_BACKENDS", "resolve_backend",
            "EGRESS_DRIFT_ENV", "EGRESS_DRIFT_STRICT", "EGRESS_DRIFT_CITY",
-           "EGRESS_DRIFT_TIMEZONE", "EGRESS_DRIFT_OFF", "EGRESS_DRIFT_POLICIES",
+           "EGRESS_DRIFT_TIMEZONE", "EGRESS_DRIFT_FOLLOW", "EGRESS_DRIFT_OFF",
+           "EGRESS_DRIFT_POLICIES",
            "DEFAULT_EGRESS_DRIFT", "DEFAULT_EGRESS_DRIFT_CITY_KM",
-           "EgressGeo", "resolve_egress_drift", "lookup_egress_geo",
+           "EgressGeo", "DriftUpdate", "resolve_egress_drift", "lookup_egress_geo",
+           "compute_drift_update",
            "build_prefs", "refuse_retired_true_headless", "TRUE_HEADLESS_ENV",
            "ProxyEgressDrifted", "ProxyEgressNonVerificabile",
            "egress_ancora_valido"]
@@ -54,11 +69,13 @@ EGRESS_DRIFT_ENV = "INVPW_EGRESS_DRIFT"
 EGRESS_DRIFT_STRICT = "strict"
 EGRESS_DRIFT_CITY = "city"
 EGRESS_DRIFT_TIMEZONE = "timezone"
+EGRESS_DRIFT_FOLLOW = "follow"
 EGRESS_DRIFT_OFF = "off"
 EGRESS_DRIFT_POLICIES = (
     EGRESS_DRIFT_STRICT,
     EGRESS_DRIFT_CITY,
     EGRESS_DRIFT_TIMEZONE,
+    EGRESS_DRIFT_FOLLOW,
     EGRESS_DRIFT_OFF,
 )
 DEFAULT_EGRESS_DRIFT = EGRESS_DRIFT_CITY
@@ -85,6 +102,8 @@ def resolve_egress_drift(policy: Optional[str] = None) -> str:
         of the launch egress location.
       - ``"timezone"``: allow egress IP changes within the same country and
         same IANA timezone (no distance limit).
+      - ``"follow"``: smoothly follow egress IP changes by updating session
+        timezone (unless explicit) and geolocation while keeping language stable.
       - ``"off"``: skip mid-session egress drift checks.
 
     When ``policy`` is ``None``, reads ``INVPW_EGRESS_DRIFT`` if set and
@@ -366,6 +385,7 @@ def build_prefs(
     # The persona's keyboards are in the prefs already: the core declares them
     # with the language and country (invisible_core.prefs._apply_locale).
     prefs[COMPOSED_PREF] = True
+    prefs[COMPOSER_STAMP_PREF] = CURRENT_COMPOSER_STAMP
     # ⛔ THE STUN SERVERS OF THE UDP-EXIT MEASUREMENT ride here for the server only (`UDP_STUN_PREF`): `op_launch`
     # takes the key out before the profile is written, as it does the seed. Not written when the launch named none.
     if udp_stun_servers:
@@ -431,6 +451,50 @@ class EgressGeo(NamedTuple):
     timezone: Optional[str]
     latitude: Optional[float]
     longitude: Optional[float]
+
+
+class DriftUpdate(NamedTuple):
+    """Computed smooth-follow update when proxy egress shifts to a new IP."""
+
+    ip: str
+    geo: EgressGeo
+    timezone: Optional[str]
+    geolocation: Optional[Dict[str, float]]
+
+
+def compute_drift_update(
+    new_ip: str,
+    seed: int,
+    *,
+    timezone_explicit: bool,
+    locale_explicit: bool,
+) -> Optional[DriftUpdate]:
+    """Compute updated timezone (if not explicit) and geolocation for ``new_ip``.
+
+    Language/locale is intentionally kept stable across mid-session egress
+    shifts per contract (``locale_explicit`` is accepted for API parity).
+    Returns ``None`` when ``new_ip`` cannot be resolved in the local GeoIP DB.
+    """
+    del locale_explicit  # language stays stable mid-session by contract
+    geo = lookup_egress_geo(new_ip)
+    if geo is None:
+        return None
+    new_tz: Optional[str] = None
+    if not timezone_explicit and geo.timezone:
+        try:
+            new_tz = validate_windows_timezone(geo.timezone)
+        except ValueError:
+            new_tz = None
+    from invisible_core import _geo
+
+    pos = _geo.position_to_declare(seed, geo.latitude, geo.longitude)
+    new_geolocation = pos.as_override() if pos is not None else None
+    return DriftUpdate(
+        ip=new_ip,
+        geo=geo,
+        timezone=new_tz,
+        geolocation=new_geolocation,
+    )
 
 
 def _haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -503,6 +567,8 @@ def _egress_within_tolerance(
         return False
     if policy == EGRESS_DRIFT_OFF:
         return True
+    if policy == EGRESS_DRIFT_FOLLOW:
+        return False
 
     base = baseline_geo if baseline_geo is not None else lookup_egress_geo(atteso)
     cur = lookup_egress_geo(attuale)
@@ -642,6 +708,11 @@ class CommonLaunch:
     #: ``unmeasured``), or None when nothing was measured. Set by `__enter__` with the timezone; it travels to the server in
     #: the prefs (`UDP_EXIT_PREF`) because the core remembers none.
     _udp_exit: Optional[str] = None
+    _viewport: Optional[Dict[str, int]] = None
+    _timezone_explicit: bool = False
+    _locale_explicit: bool = False
+    _browser_dispatcher: Any = None
+    _remote_endpoint: Any = None
 
     def _start_display(self, vd: Any) -> Any:
         vd.start()
@@ -760,7 +831,9 @@ class CommonLaunch:
         if getattr(self, "_backend", "firefox") == "chromium":
             pin = getattr(self, "_pin", None) or {}
             kwargs_chr: Dict[str, Any] = {}
-            if "viewport.width" in pin or "viewport.height" in pin:
+            if self._viewport is not None:
+                kwargs_chr["viewport"] = dict(self._viewport)
+            elif "viewport.width" in pin or "viewport.height" in pin:
                 kwargs_chr["viewport"] = {
                     "width": int(pin.get("viewport.width") or 1280),
                     "height": int(pin.get("viewport.height") or 720),
@@ -784,7 +857,11 @@ class CommonLaunch:
             # ⛔ THE VIEWPORT IS MARKED AS THE CORE'S, not the user's: a viewport the user passes to `new_context` / `new_page` replaces
             # this one whole, mark included, so what reaches the server without the mark is a choice. A popup that names no size is
             # pinned to a chosen viewport as in Playwright and left to its own window under this one (`declared_viewport`).
-            "viewport": declared_viewport(geometry["viewport"]),
+            "viewport": (
+                dict(self._viewport)
+                if self._viewport is not None
+                else declared_viewport(geometry["viewport"])
+            ),
             # ⛔ device_scale_factor and color_scheme are NO LONGER passed.
             # They were a second source for two facts invisible_core already
             # declares (layout.css.devPixelsPerPx and, since 2026-08-24,
@@ -845,9 +922,32 @@ class CommonLaunch:
     def _build_prefs(self) -> Dict[str, Any]:
         """Fingerprint prefs plus humanize toggle (always set explicitly)."""
         if getattr(self, "_backend", "firefox") == "chromium":
-            out: Dict[str, Any] = {COMPOSED_PREF: True}
+            out: Dict[str, Any] = {
+                COMPOSED_PREF: True,
+                COMPOSER_STAMP_PREF: CURRENT_COMPOSER_STAMP,
+            }
+            if getattr(self, "_profile", None) is not None:
+                scr = self._profile.screen
+                out["zoom.stealth.screen.width"] = int(scr.css_width)
+                out["zoom.stealth.screen.height"] = int(scr.css_height)
+                out["zoom.stealth.screen.device_width"] = int(scr.width)
+                out["zoom.stealth.screen.device_height"] = int(scr.height)
+                out["layout.css.devPixelsPerPx"] = str(scr.dpr)
+                out["zoom.stealth.screen.taskbar_px"] = int(scr.taskbar_px)
+                pin = getattr(self, "_pin", None) or {}
+                if (
+                    "hardware.max_touch_points" in pin
+                    and pin["hardware.max_touch_points"] is not None
+                ):
+                    out["zoom.stealth.max_touch_points"] = int(
+                        pin["hardware.max_touch_points"]
+                    )
+                else:
+                    out["zoom.stealth.max_touch_points"] = int(
+                        self._profile.hardware.max_touch_points
+                    )
             if self._locale is not None:
-                from invisible_core.juggler.keyboard import KEYBOARD_LAYOUT_PREF, profiles_pref
+                from invisible_core.juggler.keyboard import profiles_pref
 
                 out[KEYBOARD_LAYOUT_PREF] = profiles_pref(self._locale.primary)
             if self._humanize:
@@ -888,3 +988,200 @@ class CommonLaunch:
         _enable_cursor_engine(
             owner, seed=self.seed, max_seconds=_cursor_max_seconds(self._humanize)
         )
+
+    def _live_browser_dispatcher(self) -> Any:
+        """Resolve the live in-process BrowserDispatcher for this session, if available."""
+        direct = getattr(self, "_browser_dispatcher", None)
+        if direct is not None and not getattr(direct, "disposed", False):
+            return direct
+        owner = (
+            getattr(self, "_browser", None)
+            if getattr(self, "_browser", None) is not None
+            else getattr(self, "_persistent_context", None)
+        )
+        if owner is None:
+            return None
+        impl = getattr(owner, "_impl_obj", owner)
+        browser_impl = (
+            getattr(impl, "_browser", impl)
+            if getattr(impl, "_type", "") == "BrowserContext"
+            else impl
+        )
+        guid = getattr(browser_impl, "_guid", None)
+        conn = getattr(browser_impl, "_connection", None)
+        transport = getattr(conn, "_transport", None)
+        server = getattr(transport, "_server", None)
+        if server is None or not guid:
+            return None
+        try:
+            return server.object(guid)
+        except Exception:
+            return None
+
+    def _mark_context_inheritance(
+        self,
+        ctx: Any,
+        *,
+        timezone_explicit: bool,
+        geolocation_explicit: bool,
+        locale_explicit: bool = False,
+        inherits_session_timezone: Optional[bool] = None,
+    ) -> None:
+        """Record on the server-side BrowserContextDispatcher whether it inherits session geo/tz/locale."""
+        if ctx is None:
+            return
+        impl = getattr(ctx, "_impl_obj", ctx)
+        guid = getattr(impl, "_guid", None)
+        conn = getattr(impl, "_connection", None)
+        transport = getattr(conn, "_transport", None)
+        server = getattr(transport, "_server", None)
+        if server is None or not guid:
+            return
+        try:
+            ctx_disp = server.object(guid)
+        except Exception:
+            return
+        ctx_disp._explicit_timezone = bool(timezone_explicit)
+        ctx_disp._explicit_locale = bool(locale_explicit)
+        ctx_disp._explicit_geolocation = bool(geolocation_explicit)
+        ctx_disp._inherits_session_timezone = (
+            (not timezone_explicit)
+            if inherits_session_timezone is None
+            else bool(inherits_session_timezone)
+        )
+        ctx_disp._inherits_session_locale = not locale_explicit
+        ctx_disp._inherits_session_geolocation = not geolocation_explicit
+        browser_disp = getattr(ctx_disp, "browser", None)
+        browser_conn = getattr(browser_disp, "conn", None)
+        if hasattr(browser_conn, "set_context_explicit_overrides"):
+            browser_conn.set_context_explicit_overrides(
+                ctx_disp.context_id,
+                timezone=ctx_disp._explicit_timezone,
+                locale=ctx_disp._explicit_locale,
+                geolocation=ctx_disp._explicit_geolocation,
+            )
+
+    def _apply_drift_update(self, update: DriftUpdate) -> None:
+        """Apply a computed smooth-follow drift update to session state, live contexts, and remote endpoint."""
+        old_tz = self._timezone
+        old_geo = self._geolocation
+        old_baseline = getattr(self, "_egress_baseline_geo", None)
+        self._webrtc_egress_ip = update.ip
+        self._egress_baseline_geo = update.geo
+        tz_shifted = (
+            (update.timezone is not None and update.timezone != old_tz)
+            or (
+                update.geo.timezone is not None
+                and old_baseline is not None
+                and old_baseline.timezone is not None
+                and update.geo.timezone != old_baseline.timezone
+            )
+            or (
+                update.geo.timezone is not None
+                and old_tz is not None
+                and update.geo.timezone != old_tz
+            )
+        )
+        if update.timezone is not None:
+            self._timezone = update.timezone
+        clear_stale_geo = (
+            update.geolocation is None and tz_shifted and old_geo is not None
+        )
+        if update.geolocation is not None:
+            self._geolocation = dict(update.geolocation)
+        elif clear_stale_geo:
+            self._geolocation = None
+        self._uscite_non_misurabili = 0
+        push_geo = (update.geolocation is not None) or clear_stale_geo
+
+        dispatcher = self._live_browser_dispatcher()
+        if dispatcher is not None and hasattr(dispatcher, "apply_session_drift"):
+            try:
+                dispatcher.apply_session_drift(
+                    timezone_id=update.timezone,
+                    geolocation=update.geolocation,
+                    has_geolocation=push_geo,
+                    old_timezone=old_tz,
+                    old_geolocation=old_geo,
+                )
+            except Exception:
+                pass
+
+        endpoint = getattr(self, "_remote_endpoint", None)
+        if endpoint is not None and hasattr(endpoint, "update_context_defaults"):
+            try:
+                endpoint.update_context_defaults(
+                    timezone_id=update.timezone,
+                    geolocation=update.geolocation,
+                    has_geolocation=push_geo,
+                )
+            except Exception:
+                pass
+
+    def _prepare_persona_file(self, prefs: Dict[str, Any]) -> Optional[Path]:
+        """Atomically write `<profile_dir>/invisible-persona.json` and attach watcher carrier prefs."""
+        profile_dir = getattr(self, "_profile_dir", None)
+        if profile_dir is None:
+            return None
+        kb_layout = prefs.get(KEYBOARD_LAYOUT_PREF)
+        snapshot = initial_persona_snapshot(
+            self._profile,
+            timezone=self._timezone or "UTC",
+            locale=self._locale if self._locale is not None else "en-US",
+            geolocation=self._geolocation,
+            keyboard_layout=kb_layout if isinstance(kb_layout, str) else None,
+        )
+        if getattr(self, "_backend", "firefox") == "chromium":
+            hw = getattr(self, "_chromium_hw", None)
+            if hw is not None:
+                snapshot["processors"] = int(hw.hardware_concurrency)
+                snapshot["gpu"] = {
+                    "vendor": str(hw.webgl_vendor),
+                    "renderer": str(hw.webgl_renderer),
+                }
+        persona_path = write_persona_file(profile_dir, snapshot)
+        prefs[PERSONA_FILE_PREF] = str(persona_path)
+        prefs[PERSONA_SNAPSHOT_PREF] = json.dumps(snapshot, separators=(",", ":"))
+        return persona_path
+
+    def _on_live_persona_change(self, patch: Any) -> None:
+        """Sync session defaults and RemoteEndpoint context defaults after a live persona reload."""
+        new_locale_primary: Optional[str] = None
+        if getattr(patch, "timezone", None) is not None:
+            self._timezone = patch.timezone
+        if getattr(patch, "locale", None) is not None:
+            tags = tuple(t.strip() for t in str(patch.locale).split(",") if t.strip())
+            if tags:
+                primary_tag = tags[0]
+                parts = primary_tag.replace("_", "-").split("-")
+                region = next(
+                    (
+                        p.upper()
+                        for p in parts[1:]
+                        if (len(p) == 2 and p.isalpha())
+                        or (len(p) == 3 and p.isdigit())
+                    ),
+                    None,
+                )
+                self._locale = SessionLocale(languages=tags, region=region)
+                new_locale_primary = primary_tag
+        if getattr(patch, "has_geolocation", False):
+            geo = getattr(patch, "geolocation", None)
+            self._geolocation = dict(geo) if geo is not None else None
+        endpoint = getattr(self, "_remote_endpoint", None)
+        if endpoint is not None and hasattr(endpoint, "update_context_defaults"):
+            try:
+                endpoint.update_context_defaults(
+                    timezone_id=getattr(patch, "timezone", None),
+                    locale=new_locale_primary,
+                    geolocation=getattr(patch, "geolocation", None),
+                    has_geolocation=bool(getattr(patch, "has_geolocation", False)),
+                )
+            except Exception:
+                pass
+
+    def _wire_persona_callback(self) -> None:
+        """Attach `_on_live_persona_change` to the in-process BrowserDispatcher, if present."""
+        dispatcher = self._live_browser_dispatcher()
+        if dispatcher is not None and hasattr(dispatcher, "set_on_persona_change"):
+            dispatcher.set_on_persona_change(self._on_live_persona_change)

@@ -2173,7 +2173,7 @@ async def _run_eval_syntaxerror_no_double_exec_and_worker_dynamic_headers(
             await page.expose_function("__recordEvalEntry", _record_hit)
             with pytest.raises(Exception) as exc_info:
                 await page.evaluate(
-                    "(() => { window.__recordEvalEntry(); location.href = '/page2'; return new Promise(() => {}); })()"
+                    "(async () => { await window.__recordEvalEntry(); location.href = '/page2'; return new Promise(() => {}); })()"
                 )
             assert "Execution context was destroyed" in str(exc_info.value) or "navigation" in str(exc_info.value).lower()
             await page.wait_for_url("**/page2", timeout=30000)

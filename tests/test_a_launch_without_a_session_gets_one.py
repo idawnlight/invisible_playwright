@@ -20,6 +20,7 @@ import re
 import pytest
 
 from invisible_core.juggler.connection import EventListeners
+from invisible_core import COMPOSER_STAMP_PREF, CURRENT_COMPOSER_STAMP
 from invisible_playwright import _session
 from invisible_playwright._juggler import server as module
 from invisible_playwright._juggler.server import (SESSION_SEED_PREF, BrowserTypeDispatcher,
@@ -111,7 +112,10 @@ def test_a_composed_session_is_written_as_it_came(monkeypatch):
         raise AssertionError("a composed session was composed again on the server")
 
     monkeypatch.setattr(_session, "default_session", refuse)
-    written = _user_js(monkeypatch, {COMPOSED_PREF: True, "only.this": 1})
+    written = _user_js(
+        monkeypatch,
+        {COMPOSED_PREF: True, COMPOSER_STAMP_PREF: CURRENT_COMPOSER_STAMP, "only.this": 1},
+    )
     assert written == {"only.this": 1}
 
 
@@ -153,5 +157,9 @@ def test_a_variable_the_caller_names_wins_over_the_session_s(monkeypatch):
 
 @pytest.mark.unit
 def test_a_composed_launch_gets_no_variable_it_did_not_send(monkeypatch):
-    env = _launch(monkeypatch, {COMPOSED_PREF: True}, env={"ONLY": "1"})["env"]
+    env = _launch(
+        monkeypatch,
+        {COMPOSED_PREF: True, COMPOSER_STAMP_PREF: CURRENT_COMPOSER_STAMP},
+        env={"ONLY": "1"},
+    )["env"]
     assert MANIFEST not in env and "MOZ_ENABLE_WAYLAND" not in env, sorted(env)

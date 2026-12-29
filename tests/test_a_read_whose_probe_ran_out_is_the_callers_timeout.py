@@ -73,7 +73,7 @@ def test_a_probe_that_ran_out_is_the_read_timing_out_whatever_the_clock_says(
 
     assert not isinstance(caught.value, juggler.ReplyTimeout)
     assert str(caught.value) == (
-        "Timeout 300ms exceeded waiting for '#never' to match an element")
+        "Timeout 300ms exceeded. Waiting for '#never' to match an element")
     assert frame.injected.read_match.call_count == 1
 
 

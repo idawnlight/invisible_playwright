@@ -483,11 +483,28 @@ def test_a_primitive_js_property_is_compared(page, value):
         "expectedValue": {"value": value, "handles": []}})["matches"] is True
 
 
-def test_to_match_aria_is_refused_by_name(page):
-    from invisible_playwright._juggler.dispatcher import ProtocolException
+def test_to_match_aria_parses_yaml_template_and_reports_syntax_errors(page):
+    from invisible_playwright._juggler.dispatcher import ExpectNotMet
 
-    with pytest.raises(ProtocolException, match="to.match.aria"):
-        page.frame._expect_probe("to.match.aria", "main", {"expression": "to.match.aria"})
+    page.frame.enter_frames = lambda selector: ("main", selector)
+    seen = []
+    page.injected.call = lambda fid, decl, sel, opts: (seen.append(opts), {"matches": True})[1]
+    res = page.frame._expect_probe("to.match.aria", "main", {
+        "expression": "to.match.aria",
+        "expectedValue": {"value": {"s": '- heading "Hello" [level=1]'}, "handles": []},
+    })
+    assert res["matches"] is True
+    assert seen[0]["expectedValue"] == {
+        "kind": "role", "role": "heading", "name": "Hello", "level": 1
+    }
+    with pytest.raises(ExpectNotMet) as bad:
+        page.frame._expect_probe("to.match.aria", "main", {
+            "expression": "to.match.aria",
+            "expectedValue": {"value": {"s": 'heading "no dash"'}, "handles": []},
+        })
+    assert bad.value.details["customErrorMessage"] == (
+        'Aria snapshot must be a YAML sequence, elements starting with " -"'
+    )
 
 
 def test_an_error_with_details_sends_them_where_the_client_reads_them():

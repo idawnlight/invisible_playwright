@@ -127,8 +127,6 @@ def test_an_element_handle_takes_the_timeout_from_the_metadata_too(world):
 
 @pytest.mark.parametrize("guid,method,params,why", [
     ("page@1", "screenshot", {"type": "webp"}, "webp"),
-    ("frame@1", "waitForFunction",
-     {"expression": "e => e", "selector": "a"}, "selector"),
 ])
 def test_a_command_not_served_refuses_with_its_reason(world, guid, method,
                                                       params, why):

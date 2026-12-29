@@ -49,28 +49,28 @@ READINGS = [
     # (elements, the injected expect's answer, options) -> (log, unexpected)
     ([{"preview": "<input/>"}], {"matches": False, "received": {"value": "x"}},
      {"expression": "to.have.text", "isNot": False},
-     ("  locator resolved to <input/>", '  unexpected value "x"')),
+     ("    - locator resolved to <input/>", '    - unexpected value "x"')),
     ([], {"matches": False, "missingReceived": True},
      {"expression": "to.be.attached", "isNot": False},
      ("", None)),
     ([{"preview": "<li>"}, {"preview": "<li>"}], {"matches": False, "received": {"value": 2}},
      {"expression": "to.have.count", "isNot": False},
-     ("  locator resolved to 2 elements", '  unexpected value "2"')),
+     ("    - locator resolved to 2 elements", '    - unexpected value "2"')),
     ([{"preview": "<li>"}], {"matches": True, "received": {"value": 1}},
      {"expression": "to.have.count", "isNot": False},
-     ("  locator resolved to 1 element", None)),
+     ("    - locator resolved to 1 element", None)),
     ([{"preview": "<b>"}], {"matches": False, "received": {"value": True}},
      {"expression": "to.be.checked", "isNot": False},
-     ("  locator resolved to <b>", '  unexpected value "true"')),
+     ("    - locator resolved to <b>", '    - unexpected value "true"')),
     ([{"preview": "<b>"}], {"matches": False, "received": {"value": {"a": 1}}},
      {"expression": "to.have.property", "isNot": False},
-     ("  locator resolved to <b>", '  unexpected value "[object Object]"')),
+     ("    - locator resolved to <b>", '    - unexpected value "[object Object]"')),
     ([{"preview": "<b>"}], {"matches": False, "received": {"value": ["a", "b"]}},
      {"expression": "to.have.text.array", "isNot": False},
-     ("  locator resolved to 1 element", None)),
+     ("    - locator resolved to 1 element", None)),
     ([{"preview": "<b>"}], {"matches": True, "received": {"value": "x"}},
      {"expression": "to.have.text", "isNot": True},
-     ("  locator resolved to <b>", '  unexpected value "x"')),
+     ("    - locator resolved to <b>", '    - unexpected value "x"')),
 ]
 
 
@@ -112,20 +112,20 @@ def _frame(readings):
 def test_the_failure_carries_the_title_the_wait_and_every_reading():
     token = dispatcher._CURRENT_CALL.set(CallLog('Expect "to_be_visible"'))
     try:
-        reading = {"matches": False, "log": "  locator resolved to <div>",
-                   "unexpected": '  unexpected value "hidden"', "received": "hidden"}
+        reading = {"matches": False, "log": "    - locator resolved to <div>",
+                   "unexpected": '    - unexpected value "hidden"', "received": "hidden"}
         with pytest.raises(ExpectNotMet) as failure:
             _frame([reading]).op_expect({"expression": "to.be.visible",
                                          "selector": "#a1", "timeout": 111})
     finally:
         dispatcher._CURRENT_CALL.reset(token)
     log = failure.value.log
-    assert log[:4] == ['Expect "to_be_visible" with timeout 111ms',
-                       'waiting for locator("#a1")',
-                       "  locator resolved to <div>",
-                       '  unexpected value "hidden"']
-    assert len(log) > 4 and set(log[2:]) == {"  locator resolved to <div>",
-                                             '  unexpected value "hidden"'}
+    assert log[:4] == ['  - Expect "to_be_visible" locator("#a1") with timeout 111ms',
+                       '  - waiting for locator("#a1")',
+                       "    - locator resolved to <div>",
+                       '    - unexpected value "hidden"']
+    assert len(log) > 4 and set(log[2:]) == {"    - locator resolved to <div>",
+                                             '    - unexpected value "hidden"'}
 
 
 def test_a_page_assertion_has_no_wait_line_and_no_timeout_says_none():
@@ -133,7 +133,7 @@ def test_a_page_assertion_has_no_wait_line_and_no_timeout_says_none():
     try:
         frame = _frame([{"matches": True, "log": ""}])
         assert frame.op_expect({"expression": "to.have.title"}) is None
-        assert dispatcher.current_call().lines == ['Expect "to_have_title"']
+        assert dispatcher.current_call().lines == ['  - Expect "to_have_title"']
     finally:
         dispatcher._CURRENT_CALL.reset(token)
 

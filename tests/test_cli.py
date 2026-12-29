@@ -9,8 +9,9 @@ from invisible_playwright import cli
 
 @pytest.fixture(autouse=True)
 def _fetch_does_not_download_the_security_state(monkeypatch):
-    """`fetch` also looks for a newer security state (`update_security_state`), which reaches Mozilla and runs the engine: a test that is not about it does not."""
+    """`fetch` also looks for a newer security state (`update_security_state`) and the GeoIP database (`ensure_geoip_mmdb`): a test that is not about them does not reach the network."""
     monkeypatch.setattr("invisible_playwright.cli.update_security_state", lambda *a, **k: (None, False))
+    monkeypatch.setattr("invisible_playwright.cli.ensure_geoip_mmdb", lambda *a, **k: None)
 
 
 @pytest.mark.unit
@@ -77,7 +78,7 @@ def test_fetch_takes_no_arguments():
     sub = next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction))
     fetch = sub.choices["fetch"]
     optionals = {o for a in fetch._actions for o in a.option_strings}
-    assert optionals == {"-h", "--help"}, optionals
+    assert optionals == {"-h", "--help", "--backend"}, optionals
     positionals = [a.dest for a in fetch._actions if not a.option_strings]
     assert not positionals, positionals
 

@@ -49,6 +49,8 @@ What each 1.66 addition becomes here:
 
   * `includeShadow` on `Frame.content`: REFUSED when truthy (our content read
     returns the document outerHTML without serialising shadow roots).
+  * `indexedDB` on `storageState`, `setStorageState` and a context's
+    `storageState`: REFUSED when requested or provided; `False`, `None` and empty lists pass.
   * `opfs` on `storageState`, `setStorageState` and a context's `storageState`:
     REFUSED when requested or provided; `False`, `None` and empty lists pass.
   * `background` on `BrowserContext.newPage`: accepted and ignored on purpose.
@@ -92,10 +94,6 @@ def to_internal(method: Optional[str], params: Dict, metadata: Dict) -> Dict:
         _refuse("a webp screenshot is not available: the engine captures PNG "
                 "and JPEG only, and a PNG sent as webp would be a file that is "
                 "not the format asked for")
-    if method == "waitForFunction" and out.get("selector"):
-        _refuse("wait_for_function() on an element (a selector) is not "
-                "available: the predicate would run without the element it "
-                "was written for")
     if method in ("storageState", "setStorageState", "newContext",
                   "launchPersistentContext"):
         state = out.get("storageState")
@@ -110,7 +108,10 @@ def to_internal(method: Optional[str], params: Dict, metadata: Dict) -> Dict:
         if _present(out.get("opfs")) or has_opfs_origin:
             _refuse("OPFS in a storage state is not available: "
                     "origin private file system export/import is not implemented")
-    if method == "content" and _present(out.get("includeShadow")):
-        _refuse("content(include_shadow=True) is not available: "
-                "shadow DOM serialisation is not implemented")
+        has_indexed_db_origin = isinstance(origins, list) and any(
+            isinstance(o, dict) and _present(o.get("indexedDB")) for o in origins
+        )
+        if _present(out.get("indexedDB")) or has_indexed_db_origin:
+            _refuse("IndexedDB in a storage state is not available: "
+                    "IndexedDB export/import is not implemented")
     return out

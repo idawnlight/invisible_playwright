@@ -60,7 +60,18 @@ class _StubEngine(EventListeners):
 
     def send(self, method: str, params=None, session=None, timeout: float = 30.0):
         self.sent.append((method, params))
+        if method == "Browser.newPage":
+            self.dispatch_event("Browser.attachedToTarget", {
+                "sessionId": "s-1",
+                "targetInfo": {"targetId": "t-1", "type": "page"},
+            }, None)
+            self.dispatch_event("Page.frameAttached", {"frameId": "f-1"}, "s-1")
+            self.dispatch_event("Page.ready", {}, "s-1")
+            return {"targetId": "t-1"}
         return {"browserContextId": "ctx-1", "targetId": "t-1"}
+
+    def post(self, method: str, params=None, session=None):
+        self.sent.append((method, params))
 
     def startup_send(self, method: str, params=None):
         return self.send(method, params)

@@ -395,6 +395,14 @@ class Request(ChannelOwner):
         post_data: Optional[Union[Any, str, bytes]],
     ) -> None:
         if url:
+            # MODIFIED by invisible_playwright: refuse cross-protocol or schemeless URL overrides.
+            try:
+                orig_scheme = parse.urlsplit(self.url).scheme.lower()
+                new_scheme = parse.urlsplit(url).scheme.lower()
+            except ValueError:
+                raise Error("New URL must have same protocol as overridden URL")
+            if not new_scheme or new_scheme != orig_scheme:
+                raise Error("New URL must have same protocol as overridden URL")
             self._fallback_overrides.url = url
         if method:
             self._fallback_overrides.method = method

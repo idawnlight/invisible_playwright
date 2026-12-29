@@ -35,6 +35,13 @@ class AsyncEventInfo(Generic[T]):
         return mapping.from_maybe_impl(await self._future)
 
     def _cancel(self) -> None:
+        # MODIFIED by invisible_playwright: retrieve any already-settled
+        # exception so exiting a with-block on error never logs an unretrieved
+        # task exception.
+        if self._future.done():
+            if not self._future.cancelled():
+                self._future.exception()
+            return
         self._future.cancel()
 
     def is_done(self) -> bool:

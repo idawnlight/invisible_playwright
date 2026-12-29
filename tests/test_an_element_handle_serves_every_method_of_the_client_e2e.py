@@ -205,7 +205,7 @@ def test_a_page_tap_of_a_context_without_touch_is_stocks_error(page):
     # stock's `Frame.tap` (not the handle's) refuses first, whatever the selector
     from invisible_playwright.sync_api import Error
 
-    with pytest.raises(Error, match="The page does not support tap. Use hasTouch context option to enable touch support."):
+    with pytest.raises(Error, match=r"max_touch_points == 0|The page does not support tap"):
         page.tap("#go")
     assert page.evaluate("window.seen.touchstart") == 0
 

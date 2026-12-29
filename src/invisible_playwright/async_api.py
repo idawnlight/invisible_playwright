@@ -12,7 +12,15 @@ from invisible_playwright._pw._impl.browser_context import page_number_reserved
 from . import _session
 from ._cursor import resolve_cursor_engine
 from invisible_core._fpforge import Profile, generate_profile
-from invisible_core import SessionLocale, persona_cookies, prepare_session_geo, record_session_seed, resolve_session_seed
+from invisible_core import (
+    SessionLocale,
+    persona_cookies,
+    prepare_session_geo,
+    record_session_seed,
+    resolve_session_seed,
+    validate_profile_dir,
+    validate_viewport_dict,
+)
 from ._engine import assert_wire_version, resolve_executable
 from invisible_core import configure_proxy as _configure_proxy_shared
 from invisible_core._offloop import off_the_loop
@@ -43,11 +51,19 @@ class InvisiblePlaywright(_session.CommonLaunch):
         preload_newtab: Optional[bool] = None,
         backend: Optional[str] = None,
         egress_drift: Optional[str] = None,
+        viewport: Optional[Dict[str, int]] = None,
     ) -> None:
         # See sync launcher: `zoom.stealth.fpp.hw_seed` is int32_t - clamp.
         # One place decides the seed, and a profile directory remembers it
         # (invisible_core.resolve_session_seed, B314).
-        self.seed: int = resolve_session_seed(seed, profile_dir)
+        self._profile_dir: Optional[Path] = (
+            validate_profile_dir(profile_dir) if profile_dir is not None else None
+        )
+        self._viewport: Optional[Dict[str, int]] = None
+        if viewport is not None:
+            vw, vh = validate_viewport_dict(viewport)
+            self._viewport = {"width": vw, "height": vh}
+        self.seed: int = resolve_session_seed(seed, self._profile_dir)
         self._pin = pin
         self._headless = headless
         self._proxy = proxy
@@ -74,10 +90,11 @@ class InvisiblePlaywright(_session.CommonLaunch):
         # and there is none before it.
         self._locale_requested = locale
         self._locale: Optional[SessionLocale] = None
+        self._locale_explicit: bool = _session._is_explicit_tag(locale)
         self._timezone = timezone
+        self._timezone_explicit: bool = _session._is_explicit_tag(timezone)
         self._extra_prefs = extra_prefs
         self._binary_path = binary_path
-        self._profile_dir: Optional[Path] = Path(profile_dir) if profile_dir else None
         # reCAPTCHA pre-seed gated server-side; respect persistent profile.
         self._prep_recaptcha = bool(prep_recaptcha) and self._profile_dir is None
         # No `fixed_gpu_class=` - see the note on the same call in `launcher.py`.
@@ -90,10 +107,22 @@ class InvisiblePlaywright(_session.CommonLaunch):
             self._chromium_hw: Any = DesktopHardwareProfile.from_seed(
                 self.seed, pin=self._pin
             )
-            self._profile: Profile = generate_profile(self.seed, pin=None)
+            eff_vp = self._viewport
+            if eff_vp is None and self._pin and (
+                "viewport.width" in self._pin or "viewport.height" in self._pin
+            ):
+                eff_vp = {
+                    "width": int(self._pin.get("viewport.width") or 1280),
+                    "height": int(self._pin.get("viewport.height") or 720),
+                }
+            self._profile: Profile = generate_profile(
+                self.seed, pin=None, viewport=eff_vp
+            )
         else:
             self._chromium_hw = None
-            self._profile = generate_profile(self.seed, pin=self._pin)
+            self._profile = generate_profile(
+                self.seed, pin=self._pin, viewport=self._viewport
+            )
         self._pw: Optional[Playwright] = None
         self._browser: Optional[Browser] = None
         self._persistent_context: Optional[BrowserContext] = None
@@ -124,6 +153,7 @@ class InvisiblePlaywright(_session.CommonLaunch):
         #: Consecutive probes that got no response. Reset by every
         #: successful check, so it counts bursts, not the total.
         self._uscite_non_misurabili: int = 0
+        self._uscita_lock: Optional[asyncio.Lock] = None
 
     async def __aenter__(self) -> Union[Browser, BrowserContext]:
         # A retired variable is refused before anything starts (the network, a display, a process).
@@ -146,7 +176,11 @@ class InvisiblePlaywright(_session.CommonLaunch):
             self._proxy
             and self._webrtc_egress_ip
             and self._egress_drift
-            in (_session.EGRESS_DRIFT_CITY, _session.EGRESS_DRIFT_TIMEZONE)
+            in (
+                _session.EGRESS_DRIFT_CITY,
+                _session.EGRESS_DRIFT_TIMEZONE,
+                _session.EGRESS_DRIFT_FOLLOW,
+            )
         ):
             self._egress_baseline_geo = await asyncio.to_thread(
                 _session.lookup_egress_geo, self._webrtc_egress_ip
@@ -185,6 +219,7 @@ class InvisiblePlaywright(_session.CommonLaunch):
                 self._profile_dir.mkdir(parents=True, exist_ok=True)
                 # The profile is this machine from now on (B314).
                 record_session_seed(self._profile_dir, self.seed)
+                self._prepare_persona_file(prefs)
                 # firefox-5 ships the C++ overrideTimezone IDL method (C7
                 # closure), so locale + timezone_id now propagate cleanly
                 # to the persistent context without hanging the launch.
@@ -198,6 +233,30 @@ class InvisiblePlaywright(_session.CommonLaunch):
                     env=env,
                     **self._default_context_kwargs(),
                 )
+                self._mark_context_inheritance(
+                    self._persistent_context,
+                    timezone_explicit=False,
+                    locale_explicit=False,
+                    geolocation_explicit=False,
+                    inherits_session_timezone=not self._timezone_explicit,
+                )
+                _new_page_persist = self._persistent_context.new_page
+
+                async def _persistent_new_page_guarded(**kw2):
+                    browser_obj = getattr(
+                        getattr(self._persistent_context, "_impl_obj", None),
+                        "_browser",
+                        None,
+                    )
+                    if browser_obj is not None:
+                        with page_number_reserved(browser_obj):
+                            await self._assert_uscita_invariata()
+                            return await _new_page_persist(**kw2)
+                    await self._assert_uscita_invariata()
+                    return await _new_page_persist(**kw2)
+
+                self._persistent_context.new_page = _persistent_new_page_guarded  # type: ignore[assignment]
+                self._wire_persona_callback()
                 self._arm_cursor_engine(self._persistent_context)
                 return self._persistent_context
             self._browser = await btype.launch(
@@ -241,6 +300,14 @@ class InvisiblePlaywright(_session.CommonLaunch):
             or not self._webrtc_egress_ip
         ):
             return
+        lock = getattr(self, "_uscita_lock", None)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._uscita_lock = lock
+        async with lock:
+            await self._assert_uscita_invariata_locked()
+
+    async def _assert_uscita_invariata_locked(self) -> None:
         now = time.monotonic()
         if now - self._ultimo_controllo_uscita < self._INTERVALLO_CONTROLLO_USCITA_S:
             return
@@ -254,6 +321,20 @@ class InvisiblePlaywright(_session.CommonLaunch):
             baseline_geo=self._egress_baseline_geo,
         )
         if outcome == _session.USCITA_DERIVATA:
+            if self._egress_drift == _session.EGRESS_DRIFT_FOLLOW:
+                if current:
+                    update = await asyncio.to_thread(
+                        _session.compute_drift_update,
+                        current,
+                        self.seed,
+                        timezone_explicit=self._timezone_explicit,
+                        locale_explicit=self._locale_explicit,
+                    )
+                    if update is not None:
+                        await asyncio.to_thread(self._apply_drift_update, update)
+                        return
+                self._uscite_non_misurabili = 0
+                return
             raise _session.ProxyEgressDrifted(
                 "the proxy's egress IP changed during the session "
                 "(policy=%r): at launch it was %s, now it is %s. The "
@@ -271,6 +352,8 @@ class InvisiblePlaywright(_session.CommonLaunch):
             # egress anymore. It is
             # counted, instead of ignored, and rejected only if it repeats.
             self._uscite_non_misurabili += 1
+            if self._egress_drift == _session.EGRESS_DRIFT_FOLLOW:
+                return
             if self._uscite_non_misurabili >= self._MAX_USCITE_NON_MISURABILI:
                 raise _session.ProxyEgressNonVerificabile(
                     "the egress IP could not be verified for %d checks in "
@@ -291,24 +374,29 @@ class InvisiblePlaywright(_session.CommonLaunch):
         `await browser.new_page()` opened a page with the stock viewport and
         colour scheme against a fingerprint claiming the profile's screen."""
         original = browser.new_context
-        defaults = self._default_context_kwargs()
         prep = self._prep_recaptcha
         profile = self._profile  # pass the whole Profile (seed + browsing_history)
-        loc = self._locale  # the session's decision: the CONSENT cookie reads it
 
         async def seed_cookies(ctx):
             # The cookie list is the core's (persona_cookies, pure data);
             # handing it to this driver is the only part kept here. A
             # failure to seed never fails the context, as before.
             try:
-                await ctx.add_cookies(persona_cookies(profile, loc))
+                await ctx.add_cookies(persona_cookies(profile, self._locale))
             except Exception:
                 pass
 
         async def patched(**kw):
             await self._assert_uscita_invariata()
+            defaults = self._default_context_kwargs()
             merged = _session.merged_context_kwargs(defaults, kw)
             ctx = await original(**merged)
+            self._mark_context_inheritance(
+                ctx,
+                timezone_explicit=bool(kw.get("timezone_id")),
+                locale_explicit=bool(kw.get("locale")),
+                geolocation_explicit=("geolocation" in kw),
+            )
             if prep:
                 await seed_cookies(ctx)
             # ⛔ `context.new_page` TOO: the same gap as the sync path, the
@@ -344,9 +432,16 @@ class InvisiblePlaywright(_session.CommonLaunch):
             # Reserved before the check, for `_new_page_guarded`'s reason.
             with page_number_reserved(browser._impl_obj):
                 await self._assert_uscita_invariata()
+                defaults = self._default_context_kwargs()
                 merged = _session.merged_context_kwargs(defaults, kw)
                 page = await original_page(**merged)
             ctx = page.context
+            self._mark_context_inheritance(
+                ctx,
+                timezone_explicit=bool(kw.get("timezone_id")),
+                locale_explicit=bool(kw.get("locale")),
+                geolocation_explicit=("geolocation" in kw),
+            )
             if prep:
                 await seed_cookies(ctx)
             return page

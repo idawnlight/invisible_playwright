@@ -35,10 +35,16 @@ only ever name something that would then be rejected.
 from __future__ import annotations
 
 import argparse
+from pathlib import Path
 import sys
 
 from . import __version__
-from invisible_core import BINARY_VERSION, FIREFOX_UPSTREAM_VERSION, update_security_state
+from invisible_core import (
+    BINARY_VERSION,
+    FIREFOX_UPSTREAM_VERSION,
+    ensure_geoip_mmdb,
+    update_security_state,
+)
 from invisible_core.download import cache_root, engine_root, ensure_binary  # noqa: F401
 
 from ._pin import (
@@ -48,27 +54,51 @@ from ._pin import (
 )
 
 
-def _cmd_fetch(_args: argparse.Namespace) -> int:
-    """Make the engine present and correct, then say where it is.
+def _prefetch_geoip() -> None:
+    """Pre-download the GeoIP database during `fetch`, warning without failing.
 
-    The check runs BEFORE the download, not after, and that ordering is the
-    point: a cached tree that no longer matches the seal is the case worth
-    catching, and it is invisible to a "download if missing" that only looks at
-    whether a file exists.
+    A launch in an offline container or behind a proxy expects the database to
+    already be cached (issue #635). Mirrors `update_security_state`: a failure
+    prints a warning to stderr without changing the exit code or last stdout line.
     """
-    from ._session import resolve_backend
+    try:
+        ensure_geoip_mmdb()
+    except Exception as e:
+        print(f"warning: the GeoIP database could not be fetched: {e}", file=sys.stderr)
 
-    if resolve_backend(None) == "chromium":
-        from ._cdp.engine import ensure_chromium_binary
 
-        try:
-            c_path = ensure_chromium_binary()
-        except Exception as e:
-            print(f"error: {e}", file=sys.stderr)
-            return 1
-        print(c_path)
-        return 0
+def _fetch_chromium() -> Path:
+    """Check cached Chromium trees against the active seal, then fetch if needed."""
+    from invisible_core.chromium_seal import (
+        chromium_engine_problems,
+        iter_cached_chromium_engines,
+    )
+    from ._cdp.engine import active_chromium_seal, chromium_cache_root, ensure_chromium_binary
 
+    c_seal = active_chromium_seal()
+    bad = []
+    for directory, ident in iter_cached_chromium_engines(chromium_cache_root()):
+        if ident is None:
+            bad.append((directory.name, ["no readable chrome executable (incomplete tree?)"]))
+            continue
+        problems = chromium_engine_problems(ident, c_seal)
+        if problems:
+            bad.append((directory.name, list(problems)))
+
+    for name, problems in bad:
+        print(f"cached chromium engine does not match the seal: {name}", file=sys.stderr)
+        for problem in problems:
+            print(f"    {problem}", file=sys.stderr)
+    if bad:
+        print(
+            f"{len(bad)} cached chromium tree(s) will not be used; the sealed engine is "
+            f"{c_seal.tag}",
+            file=sys.stderr,
+        )
+    return ensure_chromium_binary()
+
+
+def _fetch_firefox() -> Path:
     from invisible_core.download import iter_cached_engines
     from invisible_core.seal import active_seal, engine_problems
 
@@ -94,11 +124,7 @@ def _cmd_fetch(_args: argparse.Namespace) -> int:
         print(f"{len(bad)} cached tree(s) will not be used; the sealed engine is "
               f"{seal.tag}", file=sys.stderr)
 
-    try:
-        path = ensure_binary()
-    except Exception as e:
-        print(f"error: {e}", file=sys.stderr)
-        return 1
+    path = ensure_binary()
     # The security state the core copies into every profile (the intermediates, OneCRL and the CRLite filters a retail Firefox has from its first second): `fetch` is
     # where the user asks for what is current, so it looks for newer data EVERY time (a small request to the changes feed; a collection is downloaded only when it
     # changed), has THIS engine generate the state from it and puts the result in the cache. A launch only copies from the cache. A failure here is a warning and
@@ -107,8 +133,33 @@ def _cmd_fetch(_args: argparse.Namespace) -> int:
         update_security_state(engine=path)
     except Exception as e:
         print(f"warning: the security state could not be fetched: {e}", file=sys.stderr)
-    # Last line, alone, so `$(invisible-playwright fetch)` is a path.
-    print(path)
+    return path
+
+
+def _cmd_fetch(args: argparse.Namespace) -> int:
+    """Make the selected engine(s) present and verified against their seal, then print the path."""
+    from ._session import resolve_backend
+
+    requested = getattr(args, "backend", None)
+    if requested == "all":
+        targets = ("firefox", "chromium")
+    elif requested in ("firefox", "chromium"):
+        targets = (requested,)
+    else:
+        targets = (resolve_backend(None),)
+
+    paths: list[Path] = []
+    for target in targets:
+        try:
+            paths.append(_fetch_chromium() if target == "chromium" else _fetch_firefox())
+        except Exception as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 1
+
+    _prefetch_geoip()
+    for p in paths:
+        # Last line, alone, so `$(invisible-playwright fetch)` is a path.
+        print(p)
     return 0
 
 
@@ -129,12 +180,13 @@ def _cmd_version(_args: argparse.Namespace) -> int:
     print(f"invisible_core       {core_v}" + (f"   (declared: =={want})" if want else ""))
     if recorded and recorded != core_v:
         print(f"                     install record says {recorded}  (STALE RECORD)")
-    from ._cdp.engine import chromium_cache_root, load_chromium_seal
+    from ._cdp.engine import active_chromium_seal, chromium_cache_root
 
-    c_seal = load_chromium_seal()
+    c_seal = active_chromium_seal()
     print(f"engine               {s.tag}  Firefox {s.upstream_version}  build {s.build_id}")
     print(f"seal                 {s.digest[:12]}  [{s.origin}]")
-    print(f"chromium_engine      {c_seal.get('tag')}  Chromium {c_seal.get('version')}")
+    print(f"chromium_engine      {c_seal.tag}  Chromium {c_seal.version}")
+    print(f"chromium_seal        {c_seal.digest[:12]}  [{c_seal.origin}]")
     # Where the engine lives, because `clear-cache` is gone and "how do I get
     # the disk space back" needs an answer that is not a subcommand. Two
     # roots: the engines (engine_root) and this machine's state (cache_root).
@@ -153,9 +205,16 @@ def build_parser() -> argparse.ArgumentParser:
         version=f"invisible_playwright {__version__} (BINARY_VERSION={BINARY_VERSION}, Firefox {FIREFOX_UPSTREAM_VERSION})",
     )
     sub = p.add_subparsers(dest="cmd")
-    sub.add_parser("fetch",
-                   help="download the engine if missing, check every cached one "
-                        "against the seal, print the path")
+    fetch_p = sub.add_parser(
+        "fetch",
+        help="download the engine if missing, check every cached one against the seal, print the path",
+    )
+    fetch_p.add_argument(
+        "--backend",
+        choices=("firefox", "chromium", "all"),
+        default=None,
+        help="which engine(s) to fetch (defaults to INVPW_BACKEND or firefox)",
+    )
     sub.add_parser("version", help="print wrapper, core and engine versions")
     return p
 

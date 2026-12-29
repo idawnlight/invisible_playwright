@@ -336,6 +336,11 @@ class BrowserType(ChannelOwner):
         browser = Browser.from_(result["browser"])
         browser._connect_to_browser_type(self, options, None)
         context = BrowserContext.from_(result["context"])
+        # MODIFIED by invisible_playwright: launchPersistentContext opens an initial
+        # about:blank page numbered 0 on the server; advance the client-side page
+        # counter once per initial page so the next context.new_page() gets 1.
+        for _ in context.pages:
+            browser._reserve_page_number()
         await context._initialize_har_from_options(
             record_har_path=options.get("record_har_path"),
             record_har_omit_content=options.get("record_har_omit_content"),

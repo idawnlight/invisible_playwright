@@ -128,6 +128,8 @@ profile disagree with the browser, on about 12% of seeds.
 | `hardware.storage_enabled` | bool | `True` | Whether cookies, localStorage, sessionStorage and indexedDB all work. One field for four booleans because Gecko exposes them through two levers, not four. They used to be true because nobody touched `network.cookie.cookieBehavior` or `dom.storage.enabled`, i.e. because the upstream defaults happened to be right. |
 | `hardware.generics` | str | *(20 rows)* | The CSS generic families, as `generic\|lang\|family` records separated by newlines. It was ten rows compiled into gfxPlatformFontList.cpp; the `x-math` row is load-bearing and easy to lose, because without it every MathML glyph renders in Times New Roman on every host, which no cross-OS gate can see. |
 | `hardware.accessibility_overrides` | bool | `False` | Reduced motion, reduced transparency and inverted colours. Content-exposed media features that read the HOST through different code on each platform. They agreed across our two builds when measured - by luck, both machines having no accessibility settings on - and nothing declared them. Costs nothing to close: Firefox reads these generic prefs before the native path. |
+| `hardware.disk_mb` | int | `262144` | Declared system disk size in MiB used to bound `hardware.storage_quota_mb` and keep storage estimates consistent with a real Windows volume. |
+| `hardware.disk_gb` | int | `256` | Convenience alias for `hardware.disk_mb` expressed in GiB (`disk_gb * 1024`). |
 | `screen.taskbar_px` | int | `48` | How much shorter `availHeight` is than `height`. It was the literal 48 in three places - the generator, nsScreen.cpp and nsGlobalWindowOuter.cpp - kept in step by hand. |
 
 The window around the page is not a pin: since 0.29.0 (core 38) it is a frame measured on Windows Firefox at each display scale, so `outerWidth`, `screenX` and `mozInnerScreenY` follow `screen.dpr`, which takes 1, 1.25, 1.5 or 2. A maximized window answers `screenX` -8 and is 16 wider than the work area at 100%, and a popup answers its own frame. The keys `screen.chrome_w`, `screen.chrome_h`, `screen.window_x` and `screen.window_y` are gone.
@@ -138,6 +140,7 @@ The window around the page is not a pin: since 0.29.0 (core 38) it is a frame me
 |-----|------|---------|-------|
 | `audio.sample_rate` | int | `48000`, `44100` | `AudioContext.sampleRate`. |
 | `audio.output_latency_ms` | float | `20.0` | `AudioContext.outputLatency * 1000`. |
+| `audio.output_latency_frames` | int | `960` | Exact WASAPI audio output latency in sample frames, matching `output_latency_ms` at `audio.sample_rate`. |
 | `audio.max_channel_count` | int | `2`, `6`, `8` | `AudioDestinationNode.maxChannelCount`. |
 
 ### `codec.*` (booleans)
@@ -213,6 +216,7 @@ defaults, and they are not sampled.
 | `desktop.hour_cycle` | int | `0` | The clock format, `0` meaning the locale decides, as on Windows; otherwise the host's 12/24-hour setting changes every `toLocaleTimeString()`. |
 | `desktop.select_on_focus` | bool | `True` | Tabbing into a pre-filled field selects all of it, as on Windows. |
 | `desktop.palette` | str | *(the Windows palette)* | The system colours, light and dark, as `ui.<name>\|<light>\|<dark>` records, one per line, the dark part empty where the scheme does not move it. Every persona carries both schemes; `dark_theme` says which one it uses. |
+| `desktop.windows_version` | str | `"11_24h2"` | Declared Windows release identifier (e.g. `"10_22h2"`, `"11_22h2"`, `"11_23h2"`, `"11_24h2"`) controlling Windows version-dependent surfaces. |
 
 ### Top-level
 

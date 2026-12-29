@@ -9,6 +9,7 @@ from pathlib import Path
 import platform
 import random
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -19,7 +20,17 @@ import urllib.error
 import urllib.request
 
 import platformdirs
+from invisible_core.chromium_seal import (
+    ChromiumSeal,
+    chromium_engine_problems,
+    host_sys_key,
+    iter_cached_chromium_engines,
+    load_chromium_seal_obj,
+    probe_chromium_binary,
+    verify_chromium_engine,
+)
 from invisible_core.download import file_lock
+from invisible_core.seal import EngineMismatch
 from invisible_core.seedmix import sub_seed
 
 PACKAGE_DIR = Path(__file__).resolve().parent
@@ -190,15 +201,67 @@ class DesktopHardwareProfile:
         )
 
 
+def active_chromium_seal(
+    seal_path: Optional[Union[str, os.PathLike[str]]] = None,
+) -> ChromiumSeal:
+    """Return the active :class:`ChromiumSeal` (honoring ``INVISIBLE_CHROMIUM_SEAL_FILE``)."""
+    return load_chromium_seal_obj(seal_path, default_path=DEFAULT_SEAL_PATH)
+
+
 def load_chromium_seal(
     seal_path: Optional[Union[str, os.PathLike[str]]] = None,
 ) -> Dict[str, Any]:
-    target = (
-        Path(seal_path)
-        if seal_path
-        else Path(os.environ.get(CHROMIUM_SEAL_ENV) or DEFAULT_SEAL_PATH)
+    return active_chromium_seal(seal_path).to_dict()
+
+
+def _is_writable_dir(path: Path) -> bool:
+    """True when `path` (or its nearest existing ancestor) is a writable directory."""
+    try:
+        cur = path
+        while not cur.exists():
+            parent = cur.parent
+            if parent == cur:
+                return False
+            cur = parent
+        return cur.is_dir() and os.access(cur, os.W_OK | os.X_OK)
+    except OSError:
+        return False
+
+
+def _is_secure_private_dir(path: Path, uid: int) -> bool:
+    """True when `path` is a real directory (not a symlink), owned by `uid`,
+    and not accessible by group or others (`(st_mode & 0o077) == 0`)."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return (
+        not stat.S_ISLNK(st.st_mode)
+        and stat.S_ISDIR(st.st_mode)
+        and st.st_uid == uid
+        and (st.st_mode & 0o077) == 0
     )
-    return json.loads(target.read_text(encoding="utf-8"))
+
+
+def _temp_chromium_cache_fallback() -> Path:
+    uid = os.getuid() if hasattr(os, "getuid") else None
+    tmp_root = tempfile.gettempdir()
+    if uid is None:
+        return Path(tmp_root) / "invisible-chromium"
+    candidate = Path(tmp_root) / f"invisible-chromium-{uid}"
+    try:
+        os.mkdir(candidate, 0o700)
+        try:
+            os.chmod(candidate, 0o700)
+        except OSError:
+            pass
+    except FileExistsError:
+        pass
+    except OSError:
+        candidate = None  # type: ignore[assignment]
+    if candidate is not None and _is_secure_private_dir(candidate, uid):
+        return candidate
+    return Path(tempfile.mkdtemp(prefix=f"invisible-chromium-{uid}-", dir=tmp_root))
 
 
 def chromium_cache_root() -> Path:
@@ -208,7 +271,10 @@ def chromium_cache_root() -> Path:
     xdg = os.environ.get("XDG_CACHE_HOME")
     if xdg:
         return Path(xdg).expanduser() / "invisible-chromium"
-    return Path(platformdirs.user_cache_dir("invisible-chromium"))
+    default = Path(platformdirs.user_cache_dir("invisible-chromium"))
+    if _is_writable_dir(default):
+        return default
+    return _temp_chromium_cache_fallback()
 
 
 def _sha256_file(path: Path) -> str:
@@ -339,12 +405,24 @@ def _extract_verified_archive(
 
 def resolve_chromium_executable(
     binary_path: Optional[Union[str, Path]] = None,
+    *,
+    seal_path: Optional[Union[str, os.PathLike[str]]] = None,
 ) -> Path:
+    """Resolve and verify the Chromium executable against the active seal.
+
+    Mirrors Firefox's ``_engine.resolve_executable``: explicit ``binary_path``
+    and environment overrides never bypass pre-launch seal + provenance checks.
+    """
+    seal = active_chromium_seal(seal_path)
+    sys_key = host_sys_key()
+
     if binary_path:
         resolved = Path(binary_path).expanduser().resolve()
         if not resolved.is_file():
             raise FileNotFoundError(f"Chromium binary not found: {resolved}")
-        return resolved
+        return verify_chromium_engine(
+            resolved, seal, source=f"binary_path={binary_path}", sys_key=sys_key
+        )
 
     env_bin = os.environ.get(CHROMIUM_BINARY_ENV) or os.environ.get(
         LEGACY_CHROMIUM_BINARY_ENV
@@ -355,39 +433,49 @@ def resolve_chromium_executable(
             raise FileNotFoundError(
                 f"{CHROMIUM_BINARY_ENV} points to missing file: {resolved}"
             )
-        return resolved
+        return verify_chromium_engine(
+            resolved,
+            seal,
+            source=f"{CHROMIUM_BINARY_ENV}={env_bin}",
+            sys_key=sys_key,
+        )
 
-    return ensure_chromium_binary()
+    return ensure_chromium_binary(seal_path=seal_path)
 
 
 def ensure_chromium_binary(
     *, seal_path: Optional[Union[str, os.PathLike[str]]] = None
 ) -> Path:
-    sys_key = f"{platform.system().lower()}-{platform.machine().lower()}"
-    if sys_key == "linux-amd64":
-        sys_key = "linux-x86_64"
-
-    seal = load_chromium_seal(seal_path)
-    asset = seal.get("assets", {}).get(sys_key)
-    if not asset:
+    sys_key = host_sys_key()
+    seal = active_chromium_seal(seal_path)
+    asset = seal.asset_for(sys_key)
+    if asset is None:
         raise RuntimeError(
             f"No Chromium binary asset recorded in seal for platform {sys_key}"
         )
 
-    tag = seal["tag"]
-    expected_sha = asset["sha256"]
-    expected_size = asset.get("size_bytes")
-    entry_rel = asset.get("entry_rel", "chrome")
+    tag = seal.tag
+    expected_sha = asset.sha256
+    expected_size = asset.size_bytes
+    entry_rel = asset.entry_rel
 
     install_dir = chromium_cache_root() / tag
     entry = install_dir / entry_rel
     if _is_verified_install(install_dir, entry_rel, expected_sha):
-        return entry
+        try:
+            if not chromium_engine_problems(probe_chromium_binary(entry), seal, sys_key=sys_key):
+                return entry
+        except OSError:
+            pass
 
     install_dir.parent.mkdir(parents=True, exist_ok=True)
     with file_lock(install_dir.parent / f".install-{tag}.lock"):
         if _is_verified_install(install_dir, entry_rel, expected_sha):
-            return entry
+            try:
+                if not chromium_engine_problems(probe_chromium_binary(entry), seal, sys_key=sys_key):
+                    return entry
+            except OSError:
+                pass
         with tempfile.NamedTemporaryFile(
             prefix="chromium-download-",
             suffix=".tar.gz",
@@ -396,7 +484,7 @@ def ensure_chromium_binary(
         ) as tmp_f:
             tmp_archive = Path(tmp_f.name)
         try:
-            _download_public_release_archive(asset["url"], tmp_archive)
+            _download_public_release_archive(asset.url, tmp_archive)
             _extract_verified_archive(
                 tmp_archive,
                 expected_sha256=expected_sha,
@@ -407,7 +495,9 @@ def ensure_chromium_binary(
         finally:
             tmp_archive.unlink(missing_ok=True)
 
-    return install_dir / entry_rel
+    return verify_chromium_engine(
+        install_dir / entry_rel, seal, source=f"cached:{tag}", sys_key=sys_key
+    )
 
 
 def detect_needs_no_sandbox() -> bool:

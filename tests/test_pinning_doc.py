@@ -75,6 +75,11 @@ _NOT_PINNABLE_GROUPS = {
               "different gl.SAMPLES for the same seed."),
 }
 
+#: Pin keys that are intentional aliases of a canonical dataclass field.
+_PIN_KEY_ALIASES = {
+    "hardware.disk_gb": "hardware.disk_mb",
+}
+
 
 def _doc() -> str:
     return _DOC.read_text(encoding="utf-8")
@@ -126,9 +131,12 @@ def _sample_for(key: str):
     if key in ("dark_theme",) or key.startswith("codec."):
         return True
     if key.endswith((".width", ".height", ".avail_width", ".avail_height",
-                     ".concurrency", ".storage_quota_mb", ".sample_rate",
+                     ".concurrency", ".storage_quota_mb", ".disk_mb", ".disk_gb",
+                     ".sample_rate", ".output_latency_frames",
                      ".max_channel_count", ".msaa_samples")):
         return 8
+    if key == "desktop.windows_version":
+        return "11_24h2"
     if key.endswith((".dpr", ".output_latency_ms")):
         return 1.0
     return "x"
@@ -189,7 +197,12 @@ def test_the_validators_key_table_matches_the_profile_it_pins():
         if group in _NOT_PINNABLE_GROUPS:
             continue
         excused = {f for f in fields if f"{group}.{f}" in _NOT_PINNABLE_FIELDS}
-        assert _PIN_GROUPS[group] == fields - excused, (
+        aliases = {
+            k.split(".", 1)[1]
+            for k, target in _PIN_KEY_ALIASES.items()
+            if k.split(".", 1)[0] == group and target.split(".", 1)[1] in fields
+        }
+        assert _PIN_GROUPS[group] == (fields - excused) | aliases, (
             f"group {group!r}: the validator accepts {sorted(_PIN_GROUPS[group])}, "
             f"the profile has {sorted(fields)}, excused {sorted(excused)}")
     stale_fields = sorted(k for k in _NOT_PINNABLE_FIELDS if k in _valid_keys())
