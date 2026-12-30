@@ -134,16 +134,16 @@ def _decode_double_quoted(raw: str, line_no: int, col: int, raw_line: str) -> Tu
     i = 1
     n = len(raw)
     escapes = {
-        "0": "\0",
-        "a": "\a",
-        "b": "\b",
+        "0": chr(0x00),  # YAML \0 NUL
+        "a": chr(0x07),  # YAML \a BEL
+        "b": chr(0x08),  # YAML \b BS
         "t": "\t",
         "\t": "\t",
         "n": "\n",
-        "v": "\v",
-        "f": "\f",
+        "v": chr(0x0B),  # YAML \v VT
+        "f": chr(0x0C),  # YAML \f FF
         "r": "\r",
-        "e": "\x1b",
+        "e": chr(0x1B),  # YAML \e ESC
         " ": " ",
         '"': '"',
         "/": "/",
@@ -1012,8 +1012,8 @@ def _yaml_escape_value(s: str) -> str:
     table = {
         "\\": "\\\\",
         '"': '\\"',
-        "\b": "\\b",
-        "\f": "\\f",
+        chr(0x08): "\\b",  # YAML \b BS
+        chr(0x0C): "\\f",  # YAML \f FF
         "\n": "\\n",
         "\r": "\\r",
         "\t": "\\t",

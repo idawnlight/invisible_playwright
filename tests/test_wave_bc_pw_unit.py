@@ -475,7 +475,7 @@ def test_s12_profile_dir_validation_refuses_bad_and_209_char_paths(cls, tmp_path
     import sys
     from invisible_core import _paths
 
-    for bad in ("", "   ", "bad\x00path", "bad\npath"):
+    for bad in ("", "   ", "bad" + chr(0) + "path", "bad\npath"):  # explicit NUL test vector
         with pytest.raises(ValueError):
             cls(seed=1, profile_dir=bad)
 

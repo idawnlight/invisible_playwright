@@ -45,7 +45,7 @@ def _iter_repo_files() -> list[Path]:
         out = subprocess.check_output(
             ["git", "ls-files", "-z"], cwd=ROOT, stderr=subprocess.DEVNULL
         )
-        return [ROOT / p for p in out.decode("utf-8", "replace").split("\0") if p]
+        return [ROOT / p for p in out.decode("utf-8", "replace").split(chr(0)) if p]  # git -z NUL delimiter
     except Exception:  # noqa: BLE001
         files: list[Path] = []
         for sub in ("src", "scripts", "tests", "docs"):

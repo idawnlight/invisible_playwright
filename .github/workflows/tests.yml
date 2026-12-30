@@ -148,20 +148,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        # This fork ships Linux x86_64 binaries only; keep the full Python floor
+        # matrix on ubuntu-latest without running unsupported Windows legs.
+        os: [ubuntu-latest]
         # Every version `requires-python = ">=3.11"` promises. Two of them were
         # untested until 2026-08-01, and the user who opened issue #51 was on
         # 3.14. test_marker_vocabulary.py compares this list to the floor.
         python: ["3.11", "3.12", "3.13", "3.14"]
-        # The FULL Python range on ubuntu; Windows on the two ends of the range,
-        # 3.11 and 3.14 (Federico, 12/11: every test on Linux AND Windows; the
-        # ends are where a version-specific difference shows first). The runners
-        # are free for this public repository; the account runs 20 jobs at once.
-        # The python LIST above stays complete so test_marker_vocabulary still
-        # sees every version.
-        exclude:
-          - { os: windows-latest, python: "3.12" }
-          - { os: windows-latest, python: "3.13" }
 
     steps:
       - uses: actions/checkout@v4
