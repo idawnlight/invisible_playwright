@@ -227,6 +227,9 @@ def test_async_download_failure_resolves_when_context_closes_mid_download(firefo
                 assert half_sent.wait(timeout=30.0)
                 failure_task = asyncio.create_task(dl.failure())
                 await asyncio.sleep(0)
+                # One protocol round-trip ensures Artifact.failure is already
+                # received and running on the server before ctx.close() is sent.
+                assert await page.evaluate("1") == 1
                 await ctx.close()
                 release_rest.set()
                 outcome = await failure_task

@@ -8689,11 +8689,11 @@ class ArtifactDispatcher(Dispatcher):
         return self.op_save_as_stream(params)
 
     def op_failure(self, params: Dict) -> Any:
-        if self._is_closed_or_stopping():
+        shutdown_ev = getattr(getattr(self, "server", None), "_shutdown_event", None)
+        if self.disposed or (shutdown_ev is not None and shutdown_ev.is_set()):
             raise juggler.TargetClosedError(
                 "Target page, context or browser has been closed"
             )
-        shutdown_ev = getattr(getattr(self, "server", None), "_shutdown_event", None)
         while not self.finished.wait(0.2):
             if self.disposed or (shutdown_ev is not None and shutdown_ev.is_set()):
                 if self.finished.is_set() and self.error is not None:

@@ -1071,6 +1071,29 @@ def test_p1_2_artifact_dispatcher_delete_deferred_file_lock_and_inflight_failure
     # Post-close op_failure still raises TargetClosedError.
     with pytest.raises(TargetClosedError):
         art2.op_failure({})
+
+    # Racing op_failure entered after ctx._closing flips True (before dispose) still
+    # waits for report_finished("canceled") instead of prematurely raising TargetClosedError.
+    ctx_race = BrowserContextDispatcher(server, browser, {}, "CTX-RACE")
+    art3 = ArtifactDispatcher(server, ctx_race, "uuid-3", str(tmp_path / "dl3.bin"))
+    ctx_race._closing = True
+    race_outcome: List[Any] = []
+    race_err: List[BaseException] = []
+
+    def _wait_race() -> None:
+        try:
+            race_outcome.append(art3.op_failure({}))
+        except BaseException as exc:
+            race_err.append(exc)
+
+    t3 = threading.Thread(target=_wait_race, daemon=True)
+    t3.start()
+    time.sleep(0.05)
+    art3.report_finished("canceled")
+    art3.disposed = True
+    t3.join(timeout=5.0)
+    assert not race_err
+    assert race_outcome == [{"error": "canceled"}]
     server.shutdown()
 
 
