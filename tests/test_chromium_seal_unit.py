@@ -110,3 +110,44 @@ def test_cli_version_prints_chromium_seal_digest_and_origin(capsys) -> None:
     assert "chromium_engine" in out
     assert "chromium_seal" in out
     assert cdp_engine.active_chromium_seal().digest[:12] in out
+
+
+@pytest.mark.skipif(not hasattr(__import__("os"), "posix_spawn"), reason="POSIX posix_spawn launch test")
+def test_cdp_bridge_default_args_disable_component_updater_and_ai_models(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from invisible_playwright._cdp import bridge as cdp_bridge
+
+    captured: list[list[str]] = []
+
+    def _fake_spawn(_exe, argv, _env, **_kw):
+        captured.append(list(argv))
+        raise RuntimeError("stop-after-capture")
+
+    monkeypatch.setattr(cdp_bridge.os, "posix_spawn", _fake_spawn)
+    with pytest.raises(RuntimeError, match="stop-after-capture"):
+        cdp_bridge.CDPBridgeConnection.launch(
+            tmp_path / "chrome",
+            tmp_path / "profile",
+            env={"DISPLAY": ":99"},
+            argv_extra=["--disable-features=CustomFeature"],
+            ready_timeout=5.0,
+            proxy=None,
+            no_sandbox=True,
+            window_size=(1280, 720),
+        )
+    assert len(captured) == 1
+    argv = captured[0]
+    assert "--disable-component-update" in argv
+    assert "--disable-background-networking" in argv
+    df = [a for a in argv if a.startswith("--disable-features=")]
+    assert len(df) == 1
+    feats = set(df[0].split("=", 1)[1].split(","))
+    assert {
+        "CustomFeature",
+        "PaintHolding",
+        "PaintHoldingForIframes",
+        "OptimizationHints",
+        "OptimizationTargetPrediction",
+        "OptimizationGuideModelExecution",
+    }.issubset(feats)

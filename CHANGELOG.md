@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.66.1] - 2026-12-30
+
+### Changed
+- **Disable Chromium background component/CRX & on-device AI model downloads by default (`_cdp/bridge.py`)**:
+  - Added `--disable-component-update`, `--disable-background-networking`, and disabled `OptimizationHints,OptimizationTargetPrediction,OptimizationGuideModelExecution` (merged cleanly with any caller-supplied `--disable-features=`), preventing persistent profiles from downloading hundreds of MB of `component_crx_cache`, `SODA`, `SODALanguagePacks`, `ScreenAI`, `TranslateKit`, and on-device models and eliminating startup `intranet_redirect_detector` DNS probes.
+- **CI hygiene**:
+  - Switched unit CI matrices to Linux-only (`ubuntu-latest`, Python 3.11–3.14) and added a permanent `tests/test_no_local_paths.py` guard.
+
 ## [0.66.0] - 2026-12-29
 
 ### Added

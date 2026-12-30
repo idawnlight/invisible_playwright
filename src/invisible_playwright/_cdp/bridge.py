@@ -1615,6 +1615,13 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
             ] = "disable_non_proxied_udp"
         prefs_file.write_text(json.dumps(prefs_data), encoding="utf-8")
 
+        default_disable_features = (
+            "PaintHolding",
+            "PaintHoldingForIframes",
+            "OptimizationHints",
+            "OptimizationTargetPrediction",
+            "OptimizationGuideModelExecution",
+        )
         merged_extra: List[str] = []
         merged_disable_features = False
         for item in argv_extra:
@@ -1624,7 +1631,7 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
                     for f in item.split("=", 1)[1].split(",")
                     if f.strip()
                 ]
-                for feat in ("PaintHolding", "PaintHoldingForIframes"):
+                for feat in default_disable_features:
                     if feat not in raw_feats:
                         raw_feats.append(feat)
                 merged_extra.append(f"--disable-features={','.join(raw_feats)}")
@@ -1639,6 +1646,8 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
             "--no-first-run",
             "--no-default-browser-check",
             "--disable-default-apps",
+            "--disable-component-update",
+            "--disable-background-networking",
             "--allow-pre-commit-input",
             "--no-startup-window",
             "--remote-debugging-pipe",
@@ -1648,7 +1657,7 @@ class CDPBridgeConnection(juggler_conn.EventListeners):
             "--use-angle=gl",
         ]
         if not merged_disable_features:
-            args.append("--disable-features=PaintHolding,PaintHoldingForIframes")
+            args.append(f"--disable-features={','.join(default_disable_features)}")
         if no_sandbox:
             args.append("--no-sandbox")
 
